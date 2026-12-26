@@ -1,0 +1,8 @@
+{
+  "name": "SocialDesk AI",
+  "description": "Unified Facebook Messenger and Instagram DM inbox, catalog-aware AI reply copilot, and order tracker for SMEs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

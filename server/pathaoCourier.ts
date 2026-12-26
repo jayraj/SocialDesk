@@ -1,0 +1,739 @@
+import crypto from 'crypto';
+import { getServerSealingKey } from './metaOAuth.ts';
+
+export interface ConnectedPathaoConfig {
+  env: 'sandbox' | 'live';
+  clientId: string;
+  clientSecret: string;
+  username: string;
+  password?: string;
+  pathaoStoreId?: string;
+  cachedToken?: string;
+  tokenExpiresAt?: number;
+}
+
+export interface PathaoBookingParams {
+  storeId: string;
+  orderId: string;
+  orderNumber: string;
+  recipientName: string;
+  recipientPhone: string;
+  recipientAddress: string;
+  deliveryZone?: string;
+  amountToCollect: number;
+  itemDescription?: string;
+  itemQuantity?: number;
+  specialInstruction?: string;
+}
+
+export interface PathaoBookingResult {
+  success: boolean;
+  consignmentId: string;
+  trackingNumber: string;
+  deliveryFee: number;
+  orderStatus: string;
+  trackingUrl: string;
+  isSandbox: boolean;
+  message: string;
+  error?: string;
+}
+
+export interface PathaoTrackingEvent {
+  status: string;
+  time: string;
+  description: string;
+}
+
+export interface PathaoTrackingInfo {
+  consignmentId: string;
+  orderNumber: string;
+  courier: string;
+  status: string;
+  deliveryFee: number;
+  trackingUrl: string;
+  isSandbox: boolean;
+  timeline: PathaoTrackingEvent[];
+  error?: string;
+}
+
+const PATHAO_SANDBOX_BASE = 'https://courier-api-sandbox.pathao.com';
+const PATHAO_LIVE_BASE = 'https://api-hermes.pathao.com';
+
+export const PATHAO_SIMULATION_STAGES = [
+  'Pickup Pending',
+  'Rider Assigned',
+  'Picked Up by Rider',
+  'In Transit - Central Sorting Hub',
+  'Out for Delivery',
+  'Delivered',
+] as const;
+
+interface SimulatedOrderRecord {
+  storeId: string;
+  consignmentId: string;
+  orderNumber: string;
+  recipientName: string;
+  recipientPhone: string;
+  recipientAddress: string;
+  amountToCollect: number;
+  deliveryFee: number;
+  createdAt: number;
+  stageIndex: number;
+  status: string;
+  riderName: string;
+  riderPhone: string;
+  stageTimestamps: Record<number, number>;
+}
+
+const globalStore = globalThis as typeof globalThis & {
+  __pathaoConfigsByStore?: Map<string, ConnectedPathaoConfig>;
+  __pathaoSimulatedOrders?: Map<string, SimulatedOrderRecord>;
+};
+
+const pathaoConfigsByStore = (globalStore.__pathaoConfigsByStore ??= new Map());
+const pathaoSimulatedOrders = (globalStore.__pathaoSimulatedOrders ??= new Map());
+
+function getSealingKey(): Buffer | null {
+  return getServerSealingKey();
+}
+
+export function sealConnectedPathao(cfg: ConnectedPathaoConfig): string {
+  if (!cfg?.clientId || !cfg?.clientSecret) return '';
+  const key = getSealingKey();
+  if (!key) return '';
+  const payload = JSON.stringify({
+    env: cfg.env === 'live' ? 'live' : 'sandbox',
+    clientId: (cfg.clientId || '').trim().slice(0, 80),
+    clientSecret: (cfg.clientSecret || '').trim(),
+    username: (cfg.username || '').trim().slice(0, 160),
+    password: (cfg.password || '').trim(),
+    pathaoStoreId: (cfg.pathaoStoreId || '').trim().slice(0, 80),
+  });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `pth:v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+export function unsealConnectedPathao(sealed: string): ConnectedPathaoConfig | null {
+  if (!sealed || typeof sealed !== 'string' || !sealed.startsWith('pth:v1:')) {
+    return null;
+  }
+  const key = getSealingKey();
+  if (!key) return null;
+  const parts = sealed.split(':');
+  if (parts.length !== 5) return null;
+  try {
+    const iv = Buffer.from(parts[2], 'hex');
+    const tag = Buffer.from(parts[3], 'hex');
+    const ciphertext = Buffer.from(parts[4], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(plaintext) as Partial<ConnectedPathaoConfig>;
+    if (!parsed?.clientId || !parsed?.clientSecret) return null;
+    return {
+      env: parsed.env === 'live' ? 'live' : 'sandbox',
+      clientId: String(parsed.clientId).trim().slice(0, 80),
+      clientSecret: String(parsed.clientSecret).trim(),
+      username: String(parsed.username || '').trim().slice(0, 160),
+      password: String(parsed.password || '').trim(),
+      pathaoStoreId: String(parsed.pathaoStoreId || '').trim().slice(0, 80),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function bindStorePathao(storeId: string, cfg: ConnectedPathaoConfig): void {
+  pathaoConfigsByStore.set(storeId, {
+    env: cfg.env === 'live' ? 'live' : 'sandbox',
+    clientId: (cfg.clientId || '').trim().slice(0, 80),
+    clientSecret: (cfg.clientSecret || '').trim(),
+    username: (cfg.username || '').trim().slice(0, 160),
+    password: (cfg.password || '').trim(),
+    pathaoStoreId: (cfg.pathaoStoreId || '').trim().slice(0, 80),
+  });
+}
+
+export function unbindStorePathao(storeId: string): void {
+  pathaoConfigsByStore.delete(storeId);
+}
+
+export function getStorePathao(storeId: string | undefined): ConnectedPathaoConfig | null {
+  if (!storeId) return null;
+  return pathaoConfigsByStore.get(storeId) ?? null;
+}
+
+export async function getPathaoAccessToken(
+  storeId: string
+): Promise<{ token: string | null; error?: string }> {
+  const config = getStorePathao(storeId);
+  if (!config || !config.clientId || !config.clientSecret) {
+    return { token: null, error: 'Pathao credentials are not configured.' };
+  }
+
+  if (config.cachedToken && config.tokenExpiresAt && config.tokenExpiresAt > Date.now() + 60000) {
+    return { token: config.cachedToken };
+  }
+
+  const baseUrl = config.env === 'live' ? PATHAO_LIVE_BASE : PATHAO_SANDBOX_BASE;
+  try {
+    const res = await fetch(`${baseUrl}/aladdin/api/v1/issue-token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+        username: config.username,
+        password: config.password,
+        grant_type: 'password',
+      }),
+    });
+
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { message?: string };
+      return {
+        token: null,
+        error: errBody?.message || `Pathao token request failed (${res.status}).`,
+      };
+    }
+
+    const data = (await res.json()) as { access_token?: string; expires_in?: number };
+    if (data.access_token) {
+      config.cachedToken = data.access_token;
+      config.tokenExpiresAt = Date.now() + (data.expires_in || 3600) * 1000;
+      return { token: data.access_token };
+    }
+    return { token: null, error: 'Pathao did not return an access token.' };
+  } catch (err: unknown) {
+    return {
+      token: null,
+      error: err instanceof Error ? err.message : 'Unable to reach Pathao API.',
+    };
+  }
+}
+
+export async function bookConsignmentWithPathao(
+  params: PathaoBookingParams
+): Promise<PathaoBookingResult> {
+  const {
+    storeId,
+    orderNumber,
+    recipientName,
+    recipientPhone,
+    recipientAddress,
+    deliveryZone,
+    amountToCollect,
+    itemDescription,
+    itemQuantity,
+    specialInstruction,
+  } = params;
+
+  const config = getStorePathao(storeId);
+  const isLive = config?.env === 'live';
+
+  // When configured in Live mode, strictly call Pathao's real Merchant API and report real errors
+  if (isLive && config) {
+    const tokenResult = await getPathaoAccessToken(storeId);
+    if (!tokenResult.token) {
+      return {
+        success: false,
+        consignmentId: '',
+        trackingNumber: '',
+        deliveryFee: 0,
+        orderStatus: 'Error',
+        trackingUrl: '',
+        isSandbox: false,
+        message: '',
+        error: tokenResult.error || 'Could not authenticate with Pathao Live API. Check credentials.',
+      };
+    }
+
+    try {
+      const res = await fetch(`${PATHAO_LIVE_BASE}/aladdin/api/v1/orders`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${tokenResult.token}`,
+        },
+        body: JSON.stringify({
+          store_id: Number(config.pathaoStoreId) || 1,
+          merchant_order_id: orderNumber,
+          recipient_name: recipientName.trim().slice(0, 100),
+          recipient_phone: recipientPhone.trim().slice(0, 32),
+          recipient_address: recipientAddress.trim().slice(0, 220),
+          recipient_city: 1,
+          recipient_zone: deliveryZone === 'outside_valley' ? 2 : 1,
+          delivery_type: 48,
+          item_type: 2,
+          special_instruction: (specialInstruction || 'Please call customer before delivery').slice(0, 200),
+          item_quantity: Math.max(1, Math.round(Number(itemQuantity) || 1)),
+          item_weight: 0.5,
+          amount_to_collect: Math.max(0, Math.round(amountToCollect)),
+          item_description: (itemDescription || 'Social Shop Order').slice(0, 200),
+        }),
+      });
+
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: string;
+        data?: { consignment_id?: string; delivery_fee?: number };
+      };
+
+      if (!res.ok) {
+        return {
+          success: false,
+          consignmentId: '',
+          trackingNumber: '',
+          deliveryFee: 0,
+          orderStatus: 'Error',
+          trackingUrl: '',
+          isSandbox: false,
+          message: '',
+          error: body?.message || `Pathao API rejected booking (${res.status}).`,
+        };
+      }
+
+      const consignmentId = body.data?.consignment_id || '';
+      if (!consignmentId) {
+        return {
+          success: false,
+          consignmentId: '',
+          trackingNumber: '',
+          deliveryFee: 0,
+          orderStatus: 'Error',
+          trackingUrl: '',
+          isSandbox: false,
+          message: '',
+          error: 'Pathao Live API succeeded but did not return a consignment ID.',
+        };
+      }
+
+      return {
+        success: true,
+        consignmentId,
+        trackingNumber: consignmentId,
+        deliveryFee: Number(body.data?.delivery_fee) || (deliveryZone === 'outside_valley' ? 150 : 100),
+        orderStatus: 'Pickup Pending',
+        trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(consignmentId)}`,
+        isSandbox: false,
+        message: 'Pathao consignment created successfully via Live Merchant API.',
+      };
+    } catch (err: unknown) {
+      return {
+        success: false,
+        consignmentId: '',
+        trackingNumber: '',
+        deliveryFee: 0,
+        orderStatus: 'Error',
+        trackingUrl: '',
+        isSandbox: false,
+        message: '',
+        error: err instanceof Error ? err.message : 'Failed to connect to Pathao Live API.',
+      };
+    }
+  }
+
+  // If Sandbox credentials were explicitly entered and not using default placeholder, attempt real Pathao Sandbox API first
+  if (config && config.clientId && config.clientId !== 'sandbox-merchant-client' && config.password) {
+    const tokenResult = await getPathaoAccessToken(storeId);
+    if (tokenResult.token) {
+      try {
+        const res = await fetch(`${PATHAO_SANDBOX_BASE}/aladdin/api/v1/orders`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${tokenResult.token}`,
+          },
+          body: JSON.stringify({
+            store_id: Number(config.pathaoStoreId) || 1,
+            merchant_order_id: orderNumber,
+            recipient_name: recipientName.trim().slice(0, 100),
+            recipient_phone: recipientPhone.trim().slice(0, 32),
+            recipient_address: recipientAddress.trim().slice(0, 220),
+            recipient_city: 1,
+            recipient_zone: deliveryZone === 'outside_valley' ? 2 : 1,
+            delivery_type: 48,
+            item_type: 2,
+            special_instruction: (specialInstruction || 'Please call customer before delivery').slice(0, 200),
+            item_quantity: Math.max(1, Math.round(Number(itemQuantity) || 1)),
+            item_weight: 0.5,
+            amount_to_collect: Math.max(0, Math.round(amountToCollect)),
+            item_description: (itemDescription || 'Social Shop Order').slice(0, 200),
+          }),
+        });
+        if (res.ok) {
+          const body = (await res.json()) as {
+            data?: { consignment_id?: string; delivery_fee?: number };
+          };
+          if (body.data?.consignment_id) {
+            const cid = body.data.consignment_id;
+            return {
+              success: true,
+              consignmentId: cid,
+              trackingNumber: cid,
+              deliveryFee: Number(body.data.delivery_fee) || (deliveryZone === 'outside_valley' ? 150 : 100),
+              orderStatus: 'Pickup Pending',
+              trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(cid)}`,
+              isSandbox: true,
+              message: 'Consignment booked via Pathao Sandbox Merchant API.',
+            };
+          }
+        }
+      } catch {
+        // Fall through to built-in local sandbox emulator
+      }
+    }
+  }
+
+  // Built-in local Pathao Sandbox emulator (instant testing without merchant API keys)
+  const randomSuffix = Math.floor(100000 + Math.random() * 900000);
+  const consignmentId = `PTH-SBX-${randomSuffix}`;
+  const deliveryFee = deliveryZone === 'outside_valley' ? 150 : 100;
+  const now = Date.now();
+
+  pathaoSimulatedOrders.set(consignmentId, {
+    storeId,
+    consignmentId,
+    orderNumber,
+    recipientName,
+    recipientPhone,
+    recipientAddress,
+    amountToCollect,
+    deliveryFee,
+    createdAt: now,
+    stageIndex: 0,
+    status: PATHAO_SIMULATION_STAGES[0],
+    riderName: 'Bikash Tamang',
+    riderPhone: '+977-9818554210',
+    stageTimestamps: { 0: now },
+  });
+
+  return {
+    success: true,
+    consignmentId,
+    trackingNumber: consignmentId,
+    deliveryFee,
+    orderStatus: PATHAO_SIMULATION_STAGES[0],
+    trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(consignmentId)}`,
+    isSandbox: true,
+    message: 'Consignment booked in Pathao Sandbox Mode. Waybill generated.',
+  };
+}
+
+function formatEventTime(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+export async function getPathaoConsignmentTracking(
+  storeId: string,
+  consignmentId: string,
+  orderNumber = ''
+): Promise<PathaoTrackingInfo> {
+  const config = getStorePathao(storeId);
+  const isSimulated = consignmentId.startsWith('PTH-SBX-') || pathaoSimulatedOrders.has(consignmentId);
+
+  if (config?.env === 'live' && !isSimulated) {
+    const tokenResult = await getPathaoAccessToken(storeId);
+    if (tokenResult.token) {
+      try {
+        const res = await fetch(
+          `${PATHAO_LIVE_BASE}/aladdin/api/v1/orders/${encodeURIComponent(consignmentId)}/info`,
+          {
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${tokenResult.token}`,
+            },
+          }
+        );
+        if (res.ok) {
+          const body = (await res.json()) as {
+            data?: {
+              consignment_id?: string;
+              merchant_order_id?: string;
+              order_status?: string;
+              delivery_fee?: number;
+              updated_at?: string;
+            };
+          };
+          const status = body.data?.order_status || 'In Transit';
+          return {
+            consignmentId: body.data?.consignment_id || consignmentId,
+            orderNumber: body.data?.merchant_order_id || orderNumber,
+            courier: 'Pathao Parcel',
+            status,
+            deliveryFee: Number(body.data?.delivery_fee) || 0,
+            trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(consignmentId)}`,
+            isSandbox: false,
+            timeline: [
+              {
+                status,
+                time: body.data?.updated_at ? formatEventTime(Date.parse(body.data.updated_at) || Date.now()) : formatEventTime(Date.now()),
+                description: `Live status fetched from Pathao Merchant API for ${consignmentId}.`,
+              },
+            ],
+          };
+        }
+      } catch (err: unknown) {
+        return {
+          consignmentId,
+          orderNumber,
+          courier: 'Pathao Parcel',
+          status: 'Unavailable',
+          deliveryFee: 0,
+          trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(consignmentId)}`,
+          isSandbox: false,
+          timeline: [],
+          error: err instanceof Error ? err.message : 'Unable to fetch live Pathao tracking info.',
+        };
+      }
+    }
+  }
+
+  // Ensure a sandbox record exists even if server restarted for a previously-booked PTH-SBX consignment
+  let record = pathaoSimulatedOrders.get(consignmentId);
+  if (record && record.storeId && record.storeId !== storeId) {
+    return {
+      consignmentId,
+      orderNumber,
+      courier: 'Pathao Parcel',
+      status: 'Unavailable',
+      deliveryFee: 0,
+      trackingUrl: '',
+      isSandbox: true,
+      timeline: [],
+      error: 'You do not have permission to view this consignment.',
+    };
+  }
+  if (!record) {
+    const now = Date.now();
+    record = {
+      storeId,
+      consignmentId,
+      orderNumber,
+      recipientName: 'Customer',
+      recipientPhone: '',
+      recipientAddress: 'Delivery Address',
+      amountToCollect: 0,
+      deliveryFee: 100,
+      createdAt: now,
+      stageIndex: 0,
+      status: PATHAO_SIMULATION_STAGES[0],
+      riderName: 'Bikash Tamang',
+      riderPhone: '+977-9818554210',
+      stageTimestamps: { 0: now },
+    };
+    pathaoSimulatedOrders.set(consignmentId, record);
+  }
+
+  const descriptions = [
+    `Waybill ${consignmentId} generated by store merchant.`,
+    `Pathao Rider ${record.riderName} (${record.riderPhone}) assigned for shop pickup.`,
+    'Rider collected the parcel from seller pickup location.',
+    'Parcel scanned at Pathao Kathmandu Central Sorting Hub.',
+    `Rider out for delivery to ${record.recipientAddress}. COD to collect: ${record.amountToCollect > 0 ? record.amountToCollect : '0 (Prepaid)'}.`,
+    'Parcel handed over to customer. Proof of delivery confirmed.',
+  ];
+
+  const timeline: PathaoTrackingEvent[] = [];
+  for (let i = 0; i <= record.stageIndex && i < PATHAO_SIMULATION_STAGES.length; i++) {
+    timeline.push({
+      status: PATHAO_SIMULATION_STAGES[i],
+      time: formatEventTime(record.stageTimestamps[i] || record.createdAt),
+      description: descriptions[i],
+    });
+  }
+
+  return {
+    consignmentId,
+    orderNumber: record.orderNumber || orderNumber,
+    courier: 'Pathao Parcel',
+    status: record.status,
+    deliveryFee: record.deliveryFee,
+    trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(consignmentId)}`,
+    isSandbox: true,
+    timeline,
+  };
+}
+
+export function progressPathaoSimulationStep(
+  storeId: string,
+  consignmentId: string,
+  nextStatus?: string
+): { ok: boolean; status: string; stageIndex: number; error?: string; httpStatus?: number } {
+  let record = pathaoSimulatedOrders.get(consignmentId);
+  if (record && record.storeId && record.storeId !== storeId) {
+    return {
+      ok: false,
+      status: 'Forbidden',
+      stageIndex: -1,
+      error: 'You do not have permission to update this consignment.',
+      httpStatus: 403,
+    };
+  }
+  if (!record) {
+    if (!consignmentId.startsWith('PTH-SBX-')) {
+      return {
+        ok: false,
+        status: 'Not Found',
+        stageIndex: -1,
+        error: 'Sandbox consignment not found for this store.',
+        httpStatus: 404,
+      };
+    }
+    const now = Date.now();
+    record = {
+      storeId,
+      consignmentId,
+      orderNumber: '',
+      recipientName: 'Customer',
+      recipientPhone: '',
+      recipientAddress: 'Delivery Address',
+      amountToCollect: 0,
+      deliveryFee: 100,
+      createdAt: now,
+      stageIndex: 0,
+      status: PATHAO_SIMULATION_STAGES[0],
+      riderName: 'Bikash Tamang',
+      riderPhone: '+977-9818554210',
+      stageTimestamps: { 0: now },
+    };
+    pathaoSimulatedOrders.set(consignmentId, record);
+  }
+
+  let targetIndex = record.stageIndex + 1;
+  if (nextStatus) {
+    const idx = PATHAO_SIMULATION_STAGES.indexOf(
+      nextStatus as (typeof PATHAO_SIMULATION_STAGES)[number]
+    );
+    if (idx !== -1) targetIndex = idx;
+  }
+  if (targetIndex >= PATHAO_SIMULATION_STAGES.length) {
+    targetIndex = PATHAO_SIMULATION_STAGES.length - 1;
+  }
+
+  const now = Date.now();
+  for (let i = record.stageIndex + 1; i <= targetIndex; i++) {
+    record.stageTimestamps[i] = now;
+  }
+  record.stageIndex = targetIndex;
+  record.status = PATHAO_SIMULATION_STAGES[targetIndex];
+  return { ok: true, status: record.status, stageIndex: record.stageIndex };
+}
+
+export interface PathaoPickupStore {
+  id: string;
+  name: string;
+  address: string;
+  isDefault: boolean;
+}
+
+export async function listPathaoPickupStores(storeId: string): Promise<{
+  ok: boolean;
+  isSandbox: boolean;
+  stores: PathaoPickupStore[];
+  message: string;
+  error?: string;
+}> {
+  const config = getStorePathao(storeId);
+  if (!config) {
+    return {
+      ok: false,
+      isSandbox: true,
+      stores: [],
+      message: '',
+      error: 'Connect Pathao credentials first, then test connection.',
+    };
+  }
+
+  const useRealApi =
+    config.env === 'live' ||
+    Boolean(config.clientId && config.clientId !== 'sandbox-merchant-client' && config.password);
+
+  if (useRealApi) {
+    const tokenResult = await getPathaoAccessToken(storeId);
+    if (!tokenResult.token) {
+      return {
+        ok: false,
+        isSandbox: config.env !== 'live',
+        stores: [],
+        message: '',
+        error: tokenResult.error || 'Could not authenticate with Pathao API.',
+      };
+    }
+    const baseUrl = config.env === 'live' ? PATHAO_LIVE_BASE : PATHAO_SANDBOX_BASE;
+    try {
+      const res = await fetch(`${baseUrl}/aladdin/api/v1/stores`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${tokenResult.token}`,
+        },
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: string;
+        data?: {
+          data?: Array<{
+            store_id?: number | string;
+            store_name?: string;
+            store_address?: string;
+            is_default_store?: boolean | number;
+          }>;
+        };
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          isSandbox: config.env !== 'live',
+          stores: [],
+          message: '',
+          error: body?.message || `Pathao rejected store lookup (${res.status}).`,
+        };
+      }
+      const rawList = Array.isArray(body?.data?.data) ? body.data.data : [];
+      const stores: PathaoPickupStore[] = rawList
+        .filter((s) => s?.store_id !== undefined && s?.store_id !== null)
+        .map((s) => ({
+          id: String(s.store_id),
+          name: String(s.store_name || `Store #${s.store_id}`).slice(0, 100),
+          address: String(s.store_address || '').slice(0, 200),
+          isDefault: Boolean(s.is_default_store),
+        }));
+      return {
+        ok: true,
+        isSandbox: config.env !== 'live',
+        stores,
+        message:
+          stores.length > 0
+            ? `Connection verified! Loaded ${stores.length} Pathao pickup store${stores.length === 1 ? '' : 's'}.`
+            : 'Connection verified! No pickup stores found yet in your Pathao dashboard.',
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        isSandbox: config.env !== 'live',
+        stores: [],
+        message: '',
+        error: err instanceof Error ? err.message : 'Unable to reach Pathao API.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    isSandbox: true,
+    stores: [
+      { id: '1', name: 'Main Shop Pickup (Sandbox)', address: 'Kathmandu Valley Hub', isDefault: true },
+      { id: '2', name: 'Branch Warehouse (Sandbox)', address: 'Lalitpur Dispatch Point', isDefault: false },
+    ],
+    message: 'Sandbox connection verified! Sample pickup stores loaded for testing.',
+  };
+}
