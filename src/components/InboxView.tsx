@@ -27,6 +27,10 @@ import {
   X,
   Link2,
   Check,
+  Phone,
+  Maximize2,
+  Minimize2,
+  Minus,
 } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -78,6 +82,7 @@ import {
   orderStatusMeta,
   paymentMethodLabel,
 } from '../utils/formatters';
+import { parseDashboardDate } from '../utils/dashboardMetrics';
 import {
   buildEffectiveQrPayload,
   buildHostedPayPageUrl,
@@ -212,8 +217,11 @@ export const InboxView: React.FC<InboxViewProps> = ({
 }) => {
   const [assignmentFilter, setAssignmentFilter] = useState<'all' | 'unassigned' | 'mine'>('all');
   const [channelFilter, setChannelFilter] = useState<'all' | SocialChannel>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'needs_reply' | 'order_pending'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileDetailTab, setMobileDetailTab] = useState<'chat' | 'order'>('chat');
+  const [mobileMetaExpanded, setMobileMetaExpanded] = useState(false);
+  const [mobileOrderDrawerExpanded, setMobileOrderDrawerExpanded] = useState(false);
   const [threadListWidth, setThreadListWidth] = useState<number>(() => {
     if (typeof window === 'undefined') return THREAD_LIST_DEFAULT_WIDTH;
     try {
@@ -317,6 +325,8 @@ export const InboxView: React.FC<InboxViewProps> = ({
       if (assignmentFilter === 'unassigned' && c.assignedToUid) return false;
       if (assignmentFilter === 'mine' && c.assignedToUid !== currentUserUid) return false;
       if (channelFilter !== 'all' && c.channel !== channelFilter) return false;
+      if (statusFilter === 'needs_reply' && !(c.unread || c.status === 'needs_reply')) return false;
+      if (statusFilter === 'order_pending' && c.status !== 'order_pending') return false;
       if (
         q &&
         !c.customerName.toLowerCase().includes(q) &&
@@ -327,7 +337,16 @@ export const InboxView: React.FC<InboxViewProps> = ({
       }
       return true;
     });
-  }, [conversations, assignmentFilter, channelFilter, currentUserUid, searchQuery]);
+  }, [conversations, assignmentFilter, channelFilter, statusFilter, currentUserUid, searchQuery]);
+
+  const needsReplyCount = useMemo(
+    () => conversations.filter((c) => c.unread || c.status === 'needs_reply').length,
+    [conversations]
+  );
+  const orderPendingCount = useMemo(
+    () => conversations.filter((c) => c.status === 'order_pending').length,
+    [conversations]
+  );
 
   const activeConversation = useMemo(
     () =>
@@ -425,6 +444,8 @@ export const InboxView: React.FC<InboxViewProps> = ({
     setRecentlyCreatedOrderNumber(null);
     setCustomerProfileExpanded(false);
     setMobileDetailTab('chat');
+    setMobileMetaExpanded(false);
+    setMobileOrderDrawerExpanded(false);
     setOrderZone('inside_valley');
     setOrderPaymentMethod(store.codEnabled !== false ? 'cod' : 'qr_prepaid');
     setOrderShippingFee(Math.max(0, Number(store.shippingFee) || 0));
@@ -1061,9 +1082,13 @@ export const InboxView: React.FC<InboxViewProps> = ({
           }
         }
       } else if (handle.startsWith('meta-fb:') || handle.startsWith('meta-ig:')) {
-        const recipientId = handle.split(':')[1] ?? '';
+        const recipientId = handle.replace(/^meta-(?:fb|ig):/i, '').trim();
+        const hasValidMetaId = /^\d{5,32}$/.test(recipientId);
         const token = await auth.currentUser?.getIdToken();
-        if (recipientId && token) {
+        if (!activeConversation.pendingCommentId && !hasValidMetaId) {
+          toastMsg =
+            'Saved in Inbox (no valid Meta messaging ID for this contact yet — ask them to message your Page first).';
+        } else if (recipientId && token) {
           const metaRes = await fetch('/api/channels/send-meta', {
             method: 'POST',
             headers: {
@@ -1172,7 +1197,9 @@ export const InboxView: React.FC<InboxViewProps> = ({
       }
 
       const replyText = composerText.trim();
-      const recipientId = activeConversation.customerHandle.split(':')[1] ?? '';
+      const recipientId = activeConversation.customerHandle
+        .replace(/^meta-(?:fb|ig):/i, '')
+        .trim();
       const metaRes = await fetch('/api/channels/send-meta', {
         method: 'POST',
         headers: {
@@ -1279,8 +1306,15 @@ export const InboxView: React.FC<InboxViewProps> = ({
     if (!recipientHandle.startsWith('meta-fb:') && !recipientHandle.startsWith('meta-ig:')) {
       return { delivered: false };
     }
-    const recipientId = recipientHandle.split(':')[1] ?? '';
+    const recipientId = recipientHandle.replace(/^meta-(?:fb|ig):/i, '').trim();
     if (!recipientId) return { delivered: false };
+    if (!pendingCommentId && !/^\d{5,32}$/.test(recipientId)) {
+      return {
+        delivered: false,
+        notice:
+          'No valid Meta messaging ID for this contact yet. Ask them to message your Page first.',
+      };
+    }
 
     const metaRes = await fetch('/api/channels/send-meta', {
       method: 'POST',
@@ -1763,14 +1797,29 @@ export const InboxView: React.FC<InboxViewProps> = ({
         if (checkRes.status === 400) {
           const saved = await loadStoreSealedEsewaConnection(storeId);
           if (saved?.sealedToken) {
-            await fetch('/api/esewa/hydrate', {
+            const hydrateRes = await fetch('/api/esewa/hydrate', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${token}`,
               },
-              body: JSON.stringify({ storeId, sealedToken: saved.sealedToken }),
+              body: JSON.stringify({
+                storeId,
+                sealedToken: saved.sealedToken,
+                productCode: saved.productCode || store.esewaProductCode || '',
+                env: store.esewaEnv ?? 'sandbox',
+              }),
             });
+            const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+              ok?: boolean;
+              error?: string;
+            } | null;
+            if (!hydrateRes.ok || !hydrateData?.ok) {
+              throw new Error(
+                hydrateData?.error ||
+                  'Saved eSewa credentials could not be unlocked. Re-save your eSewa settings.'
+              );
+            }
             checkRes = await callCheckStatus();
           }
         }
@@ -1812,7 +1861,7 @@ export const InboxView: React.FC<InboxViewProps> = ({
         if (checkRes.status === 400) {
           const saved = await loadStoreSealedKhaltiConnection(storeId);
           if (saved?.sealedToken) {
-            await fetch('/api/khalti/hydrate', {
+            const hydrateRes = await fetch('/api/khalti/hydrate', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -1820,6 +1869,16 @@ export const InboxView: React.FC<InboxViewProps> = ({
               },
               body: JSON.stringify({ storeId, sealedToken: saved.sealedToken }),
             });
+            const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+              ok?: boolean;
+              error?: string;
+            } | null;
+            if (!hydrateRes.ok || !hydrateData?.ok) {
+              throw new Error(
+                hydrateData?.error ||
+                  'Saved Khalti credentials could not be unlocked. Re-save your Khalti settings.'
+              );
+            }
             checkRes = await callCheckStatus();
           }
         }
@@ -2132,6 +2191,30 @@ export const InboxView: React.FC<InboxViewProps> = ({
             ))}
           </div>
 
+          {/* Urgency & Stage Quick Filters */}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5" role="group" aria-label="Filter by status">
+            {(
+              [
+                { id: 'all', label: 'All Stages' },
+                { id: 'needs_reply', label: `Needs Reply (${needsReplyCount})` },
+                { id: 'order_pending', label: `Order Pending (${orderPendingCount})` },
+              ] as const
+            ).map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => setStatusFilter(st.id)}
+                className={`min-h-[30px] lg:min-h-[26px] px-2.5 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  statusFilter === st.id
+                    ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8] font-semibold'
+                    : 'bg-white border-[#E2E8F0] text-[#475569] hover:text-[#0F172A]'
+                }`}
+              >
+                {st.label}
+              </button>
+            ))}
+          </div>
+
           {commentSyncNotice && (
             <div
               role="status"
@@ -2201,143 +2284,199 @@ export const InboxView: React.FC<InboxViewProps> = ({
                     ? 'bg-transparent text-[#DB2777] border border-[#E2E8F0]'
                     : 'bg-transparent text-[#1877F2] border border-[#E2E8F0]';
 
+              const updatedDate = parseDashboardDate(conv.updatedAt) ?? parseDashboardDate(conv.createdAt);
+              const waitMinutes =
+                (conv.unread || conv.status === 'needs_reply') && updatedDate
+                  ? Math.max(0, Math.floor((presenceNowMs - updatedDate.getTime()) / 60000))
+                  : 0;
+              const waitLabel =
+                waitMinutes >= 60
+                  ? `${Math.floor(waitMinutes / 60)}h wait`
+                  : waitMinutes >= 15
+                    ? `${waitMinutes}m wait`
+                    : '';
+
               return (
-                <button
+                <div
                   key={conv.id}
-                  type="button"
-                  onClick={() => onSelectConversation(conv.id)}
-                  className={`relative w-full min-h-[60px] text-left px-3.5 py-2.5 transition-colors flex items-start gap-2.5 ${
+                  className={`relative w-full transition-colors flex items-stretch ${
                     isSelected
                       ? 'bg-[#EFF6FF]/90'
                       : 'bg-white hover:bg-[#F8FAFC]'
                   }`}
                 >
-                  {/* Channel Platform Icon */}
-                  <div className="relative shrink-0 mt-0.5">
-                    <div
-                      title={channelLabel(conv.channel)}
-                      aria-label={channelLabel(conv.channel)}
-                      className={`w-7 h-7 rounded-lg flex items-center justify-center select-none transition-colors ${channelIconContainerStyles} ${
-                        isSelected ? 'ring-2 ring-[#2563EB]/20' : ''
-                      }`}
-                    >
-                      {conv.channel === 'whatsapp' ? (
-                        <svg
-                          viewBox="0 0 24 24"
-                          className="w-3.5 h-3.5 fill-none stroke-current"
-                          strokeWidth="1.75"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M21 11.5a8.5 8.5 0 0 1-12.5 7.5L3 20.5l1.6-5.2A8.5 8.5 0 1 1 21 11.5Z" />
-                          <path d="M9.5 9.2c.2-.4.5-.4.7-.4h.4c.2 0 .4.1.5.4l.6 1.4c.1.2.1.4-.1.6l-.4.4a6.4 6.4 0 0 0 2.6 2.6l.4-.4c.2-.2.4-.2.6-.1l1.4.6c.3.1.4.3.4.5v.4c0 .2 0 .5-.4.7-.4.3-1.2.5-2.1.2-1.9-.6-4.2-2.9-4.8-4.8-.3-.9-.1-1.7.2-2.1Z" />
-                        </svg>
-                      ) : conv.channel === 'instagram' ? (
-                        <svg
-                          viewBox="0 0 24 24"
-                          className="w-3.5 h-3.5 fill-none stroke-current"
-                          strokeWidth="1.75"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <rect x="3" y="3" width="18" height="18" rx="5" />
-                          <circle cx="12" cy="12" r="3.8" />
-                          <circle cx="17.3" cy="6.7" r="0.8" className="fill-current stroke-none" />
-                        </svg>
-                      ) : (
-                        <svg
-                          viewBox="0 0 24 24"
-                          className="w-3.5 h-3.5 fill-none stroke-current"
-                          strokeWidth="1.75"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M16 4h-2.5A3.5 3.5 0 0 0 10 7.5V10H7.5v3.2H10V20h3.3v-6.8h2.6l.5-3.2h-3.1V7.7c0-.7.4-1.2 1.2-1.2H16V4Z" />
-                        </svg>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`text-sm truncate min-w-0 ${
-                          isSelected
-                            ? 'font-semibold text-[#1D4ED8]'
-                            : conv.unread
-                              ? 'font-semibold text-[#0F172A]'
-                              : 'font-medium text-[#0F172A]'
+                  <button
+                    type="button"
+                    onClick={() => onSelectConversation(conv.id)}
+                    className="flex-1 min-w-0 min-h-[60px] text-left px-3.5 py-2.5 flex items-start gap-2.5"
+                  >
+                    {/* Channel Platform Icon */}
+                    <div className="relative shrink-0 mt-0.5">
+                      <div
+                        title={channelLabel(conv.channel)}
+                        aria-label={channelLabel(conv.channel)}
+                        className={`w-7 h-7 rounded-lg flex items-center justify-center select-none transition-colors ${channelIconContainerStyles} ${
+                          isSelected ? 'ring-2 ring-[#2563EB]/20' : ''
                         }`}
                       >
-                        {conv.unread && (
-                          <span className="text-[#2563EB] mr-1" aria-label="Unread">
-                            •
-                          </span>
+                        {conv.channel === 'whatsapp' ? (
+                          <svg
+                            viewBox="0 0 24 24"
+                            className="w-3.5 h-3.5 fill-none stroke-current"
+                            strokeWidth="1.75"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M21 11.5a8.5 8.5 0 0 1-12.5 7.5L3 20.5l1.6-5.2A8.5 8.5 0 1 1 21 11.5Z" />
+                            <path d="M9.5 9.2c.2-.4.5-.4.7-.4h.4c.2 0 .4.1.5.4l.6 1.4c.1.2.1.4-.1.6l-.4.4a6.4 6.4 0 0 0 2.6 2.6l.4-.4c.2-.2.4-.2.6-.1l1.4.6c.3.1.4.3.4.5v.4c0 .2 0 .5-.4.7-.4.3-1.2.5-2.1.2-1.9-.6-4.2-2.9-4.8-4.8-.3-.9-.1-1.7.2-2.1Z" />
+                          </svg>
+                        ) : conv.channel === 'instagram' ? (
+                          <svg
+                            viewBox="0 0 24 24"
+                            className="w-3.5 h-3.5 fill-none stroke-current"
+                            strokeWidth="1.75"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <rect x="3" y="3" width="18" height="18" rx="5" />
+                            <circle cx="12" cy="12" r="3.8" />
+                            <circle cx="17.3" cy="6.7" r="0.8" className="fill-current stroke-none" />
+                          </svg>
+                        ) : (
+                          <svg
+                            viewBox="0 0 24 24"
+                            className="w-3.5 h-3.5 fill-none stroke-current"
+                            strokeWidth="1.75"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M16 4h-2.5A3.5 3.5 0 0 0 10 7.5V10H7.5v3.2H10V20h3.3v-6.8h2.6l.5-3.2h-3.1V7.7c0-.7.4-1.2 1.2-1.2H16V4Z" />
+                          </svg>
                         )}
-                        {conv.customerName}
-                      </span>
-                      <span
-                        className={`text-[11px] font-mono tabular-nums shrink-0 ${
-                          isSelected ? 'text-[#1D4ED8] font-medium' : 'text-[#64748B]'
-                        }`}
-                      >
-                        {formatTimestamp(conv.updatedAt)}
-                      </span>
+                      </div>
                     </div>
 
-                    <div className="mt-0.5 text-[11px] text-[#64748B] truncate flex items-center gap-1.5 min-w-0">
-                      <span className="shrink-0">{channelLabel(conv.channel)}</span>
-                      {conv.pendingCommentId && (
-                        <>
-                          <span aria-hidden="true" className="shrink-0">·</span>
-                          <span className="shrink-0 font-medium text-[#7C3AED]">Comment</span>
-                        </>
-                      )}
-                      {(() => {
-                        const sourceLabel =
-                          conv.channel === 'instagram'
-                            ? conv.sourceIgUsername || conv.sourcePageName || ''
-                            : conv.sourcePageName || '';
-                        if (!sourceLabel) return null;
-                        return (
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`text-sm truncate min-w-0 ${
+                            isSelected
+                              ? 'font-semibold text-[#1D4ED8]'
+                              : conv.unread
+                                ? 'font-semibold text-[#0F172A]'
+                                : 'font-medium text-[#0F172A]'
+                          }`}
+                        >
+                          {conv.unread && (
+                            <span className="text-[#2563EB] mr-1" aria-label="Unread">
+                              •
+                            </span>
+                          )}
+                          {conv.customerName}
+                        </span>
+                        <span
+                          className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                            waitMinutes >= 60
+                              ? 'text-[#DC2626] font-semibold'
+                              : waitMinutes >= 15
+                                ? 'text-[#D97706] font-semibold'
+                                : isSelected
+                                  ? 'text-[#1D4ED8] font-medium'
+                                  : 'text-[#64748B]'
+                          }`}
+                        >
+                          {waitLabel ? `${waitLabel}` : formatTimestamp(conv.updatedAt)}
+                        </span>
+                      </div>
+
+                      <div className="mt-0.5 text-[11px] text-[#64748B] truncate flex items-center gap-1.5 min-w-0">
+                        <span className="shrink-0">{channelLabel(conv.channel)}</span>
+                        {conv.pendingCommentId && (
                           <>
                             <span aria-hidden="true" className="shrink-0">·</span>
-                            <span className="truncate font-medium text-[#475569]" title={sourceLabel}>
-                              {sourceLabel}
-                            </span>
+                            <span className="shrink-0 font-medium text-[#7C3AED]">Comment</span>
                           </>
-                        );
-                      })()}
-                      <span aria-hidden="true" className="shrink-0">·</span>
-                      <span
-                        className={`shrink-0 ${
-                          !conv.assignedToUid
-                            ? 'text-[#D97706] font-semibold'
-                            : conv.assignedToUid === currentUserUid
-                              ? 'text-[#16A34A] font-semibold'
-                              : 'text-[#475569] font-semibold'
+                        )}
+                        {(() => {
+                          const sourceLabel =
+                            conv.channel === 'instagram'
+                              ? conv.sourceIgUsername || conv.sourcePageName || ''
+                              : conv.sourcePageName || '';
+                          if (!sourceLabel) return null;
+                          return (
+                            <>
+                              <span aria-hidden="true" className="shrink-0">·</span>
+                              <span className="truncate font-medium text-[#475569]" title={sourceLabel}>
+                                {sourceLabel}
+                              </span>
+                            </>
+                          );
+                        })()}
+                        <span aria-hidden="true" className="shrink-0">·</span>
+                        <span
+                          className={`shrink-0 ${
+                            !conv.assignedToUid
+                              ? 'text-[#D97706] font-semibold'
+                              : conv.assignedToUid === currentUserUid
+                                ? 'text-[#16A34A] font-semibold'
+                                : 'text-[#475569] font-semibold'
+                          }`}
+                        >
+                          {assigneeLabel}
+                        </span>
+                      </div>
+
+                      <p
+                        className={`mt-1 text-xs truncate ${
+                          isSelected
+                            ? 'text-[#1E293B] font-medium'
+                            : conv.unread
+                              ? 'text-[#0F172A] font-medium'
+                              : 'text-[#64748B]'
                         }`}
                       >
-                        {assigneeLabel}
-                      </span>
+                        {conv.lastMessage}
+                      </p>
                     </div>
+                  </button>
 
-                    <p
-                      className={`mt-1 text-xs truncate ${
-                        isSelected
-                          ? 'text-[#1E293B] font-medium'
-                          : conv.unread
-                            ? 'text-[#0F172A] font-medium'
-                            : 'text-[#64748B]'
-                      }`}
-                    >
-                      {conv.lastMessage}
-                    </p>
-                  </div>
-                </button>
+                  {!conv.assignedToUid && (
+                    <div className="flex items-center pr-2.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          if (isDemo && demoActions) {
+                            demoActions.onClaimOrAssign(conv.id, currentUserUid, currentUserName);
+                            onShowToast(`Claimed ${conv.customerName}.`);
+                          } else {
+                            const res = await claimConversationAtomically(
+                              storeId,
+                              conv.id,
+                              currentUserUid,
+                              currentUserName,
+                              { forceTakeover: false }
+                            );
+                            if (res.ok) {
+                              onShowToast(`Claimed ${conv.customerName}.`);
+                            } else {
+                              onShowToast(
+                                `Already claimed by ${res.claimedByName || 'another salesperson'}.`
+                              );
+                            }
+                          }
+                          onSelectConversation(conv.id);
+                        }}
+                        className="min-h-[36px] px-2.5 py-1 rounded-lg border border-[#CBD5E1] bg-white text-[11px] font-semibold text-[#0F172A] hover:bg-[#0F172A] hover:text-white transition-colors whitespace-nowrap"
+                      >
+                        Claim
+                      </button>
+                    </div>
+                  )}
+                </div>
               );
             })
           )}
@@ -2379,7 +2518,7 @@ export const InboxView: React.FC<InboxViewProps> = ({
       {/* Column 2: Active Chat, Assignment & AI Copilot Composer */}
       <section
         className={`bg-white flex-col overflow-hidden min-h-0 min-w-0 lg:flex-1 lg:min-w-[320px] ${
-          mobileThreadOpen && mobileDetailTab === 'chat'
+          mobileThreadOpen
             ? 'flex h-[100dvh] border-0 rounded-none lg:border lg:border-[#E2E8F0] lg:rounded-xl lg:h-full'
             : 'hidden lg:flex lg:border lg:border-[#E2E8F0] lg:rounded-xl lg:h-full'
         }`}
@@ -2407,13 +2546,13 @@ export const InboxView: React.FC<InboxViewProps> = ({
         ) : (
           <>
             {/* Mobile Sticky Thread Drill-Down Bar */}
-            <div className="lg:hidden h-[52px] px-2.5 border-b border-[#E2E8F0] bg-white flex items-center justify-between gap-2 shrink-0">
+            <div className="lg:hidden h-[52px] px-2 border-b border-[#E2E8F0] bg-white flex items-center justify-between gap-1.5 shrink-0">
               <div className="flex items-center gap-1 min-w-0">
                 <button
                   type="button"
                   onClick={() => onCloseMobileThread?.()}
                   aria-label="Back to conversations"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-[#0F172A] hover:bg-[#F8FAFC] shrink-0"
+                  className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-lg text-[#0F172A] hover:bg-[#F8FAFC] shrink-0"
                 >
                   <ArrowLeft className="w-5 h-5" />
                 </button>
@@ -2423,50 +2562,74 @@ export const InboxView: React.FC<InboxViewProps> = ({
                   </div>
                   <div className="text-[11px] text-[#64748B] truncate leading-tight">
                     {channelLabel(activeConversation.channel)}
-                    {(() => {
-                      const sourceLabel =
-                        activeConversation.channel === 'instagram'
-                          ? activeConversation.sourceIgUsername || activeConversation.sourcePageName || ''
-                          : activeConversation.sourcePageName || '';
-                      return sourceLabel ? ` · ${sourceLabel}` : '';
-                    })()}
                     {' · '}
                     {intentLabel(activeConversation.intent)}
                   </div>
                 </div>
               </div>
 
-              <div className="flex items-center p-0.5 bg-[#F1F5F9] rounded-lg shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
+                {activeCustomer?.phone?.trim() && (
+                  <a
+                    href={`tel:${activeCustomer.phone.replace(/[^+\d]/g, '')}`}
+                    aria-label={`Call ${activeCustomer.name}`}
+                    className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] hover:bg-[#F1F5F9] shrink-0"
+                  >
+                    <Phone className="w-4 h-4 text-[#16A34A]" />
+                  </a>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setMobileDetailTab('chat')}
-                  className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
-                    mobileDetailTab === 'chat'
-                      ? 'bg-white text-[#0F172A] shadow-xs'
-                      : 'text-[#64748B]'
+                  onClick={() => setMobileMetaExpanded((prev) => !prev)}
+                  aria-expanded={mobileMetaExpanded}
+                  aria-label="Thread status and assignment options"
+                  className={`min-h-[40px] min-w-[38px] inline-flex items-center justify-center rounded-lg border transition-colors shrink-0 ${
+                    mobileMetaExpanded
+                      ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
+                      : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#475569]'
                   }`}
                 >
-                  Chat
+                  <SlidersHorizontal className="w-4 h-4" />
                 </button>
+
                 <button
                   type="button"
-                  onClick={() => setMobileDetailTab('order')}
-                  className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                  onClick={() => {
+                    if (mobileDetailTab === 'order') {
+                      setMobileDetailTab('chat');
+                    } else {
+                      if (openCustomerOrders.length === 0 && matchingPendingCheckouts.length === 0) {
+                        setShowOrderForm(true);
+                      }
+                      setMobileDetailTab('order');
+                    }
+                  }}
+                  className={`min-h-[40px] px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     mobileDetailTab === 'order'
-                      ? 'bg-white text-[#0F172A] shadow-xs'
-                      : 'text-[#64748B]'
+                      ? 'bg-[#0F172A] text-white'
+                      : 'bg-[#2563EB] text-white hover:bg-[#1D4ED8]'
                   }`}
                 >
-                  Order
                   {openCustomerOrders.length + matchingPendingCheckouts.length > 0
-                    ? ` (${openCustomerOrders.length + matchingPendingCheckouts.length})`
-                    : ''}
+                    ? `Order (${openCustomerOrders.length + matchingPendingCheckouts.length})`
+                    : '+ Order'}
                 </button>
               </div>
             </div>
 
-            {/* Thread Header with Claim & Rep Assignee Controls */}
-            <div className="px-3.5 py-2.5 lg:px-4 lg:py-3.5 border-b border-[#E2E8F0] space-y-2 shrink-0">
+            {/* Thread Header with Claim & Rep Assignee Controls (always expanded on lg, compact toggle on mobile) */}
+            <div
+              className={`px-3.5 py-2.5 lg:px-4 lg:py-3.5 border-b border-[#E2E8F0] space-y-2 shrink-0 ${
+                mobileMetaExpanded ||
+                ownedByOther ||
+                otherActiveViewers.length > 0 ||
+                !activeConversation.assignedToUid ||
+                detectedPostProduct
+                  ? 'block'
+                  : 'hidden lg:block'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 hidden lg:block">
                   <h2 className="text-sm font-semibold text-[#0F172A] truncate">
@@ -2756,94 +2919,76 @@ export const InboxView: React.FC<InboxViewProps> = ({
               onSubmit={handleSendReply}
               className="p-3 sm:p-3.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-3.5 border-t border-[#E2E8F0] bg-white space-y-2.5 shrink-0"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                   <button
                     type="button"
                     onClick={handleGenerateDraft}
                     disabled={aiLoading}
-                    className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-[34px] px-3 py-1.5 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] text-xs font-semibold text-[#1D4ED8] hover:bg-[#DBEAFE] disabled:opacity-50 transition-colors whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-[34px] px-3 py-1.5 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] text-xs font-semibold text-[#1D4ED8] hover:bg-[#DBEAFE] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    <span>{aiLoading ? 'Drafting...' : 'Draft AI Reply'}</span>
+                    <span>{aiLoading ? 'Drafting...' : 'AI Reply'}</span>
                   </button>
+
+                  {products.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowShareProductBar((prev) => !prev)}
+                      disabled={ownedByOther || sendingProductLink}
+                      aria-expanded={showShareProductBar}
+                      title="Share a hosted single-product checkout link with QR & COD"
+                      className={`inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-[34px] px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                        showShareProductBar
+                          ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
+                          : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#0F172A] hover:bg-[#F1F5F9]'
+                      }`}
+                    >
+                      <Link2 className="w-3.5 h-3.5 text-[#2563EB]" />
+                      <span className="sm:hidden">Product</span>
+                      <span className="hidden sm:inline">Share Product Link</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
-                    onClick={() => setReplyToolsOpen((prev) => !prev)}
-                    aria-expanded={replyToolsOpen}
-                    className={`sm:hidden inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
-                      replyToolsOpen || showShareProductBar
-                        ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
-                        : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#334155]'
-                    }`}
+                    onClick={() => void handleSendPaymentQr()}
+                    disabled={ownedByOther || sendingQr}
+                    title={
+                      ownedByOther
+                        ? isOwner
+                          ? `Owned by ${activeConversation.assignedToName || 'another rep'} — click Take Over first`
+                          : `Owned by ${activeConversation.assignedToName || 'another rep'} — admin takeover required`
+                        : hasPaymentConfigured
+                          ? 'Send scannable QR & payment link in chat'
+                          : 'Configure Payment QR in Store Setup & Channels first'
+                    }
+                    className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-[34px] px-3 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs font-semibold text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                   >
-                    <SlidersHorizontal className="w-3.5 h-3.5" />
-                    <span>Tools</span>
+                    <QrCode className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <span className="sm:hidden">{sendingQr ? 'Sending...' : 'QR'}</span>
+                    <span className="hidden sm:inline">{sendingQr ? 'Sending QR...' : 'Share Payment QR'}</span>
                   </button>
 
-                  <div
-                    className={`${
-                      replyToolsOpen || showShareProductBar ? 'flex' : 'hidden sm:flex'
-                    } flex-wrap items-center gap-1.5 sm:gap-2 w-full sm:w-auto pt-1 sm:pt-0`}
+                  <select
+                    value={replyLanguage}
+                    onChange={(e) => setReplyLanguage(e.target.value as ReplyLanguage)}
+                    aria-label="AI reply language"
+                    title="AI reply language"
+                    className="min-h-[40px] sm:min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs font-medium text-[#334155] shrink-0"
                   >
-                    <select
-                      value={replyLanguage}
-                      onChange={(e) => setReplyLanguage(e.target.value as ReplyLanguage)}
-                      aria-label="AI reply language"
-                      title="AI reply language"
-                      className="min-h-[40px] sm:min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs font-medium text-[#334155]"
-                    >
-                      <option value="auto">Lang: Auto</option>
-                      <option value="roman_nepali">Romanized Nepali</option>
-                      <option value="hinglish">Hinglish</option>
-                      <option value="nepali_devanagari">नेपाली (Nepali)</option>
-                      <option value="english">English</option>
-                    </select>
-
-                    <button
-                      type="button"
-                      onClick={() => void handleSendPaymentQr()}
-                      disabled={ownedByOther || sendingQr}
-                      title={
-                        ownedByOther
-                          ? isOwner
-                            ? `Owned by ${activeConversation.assignedToName || 'another rep'} — click Take Over first`
-                            : `Owned by ${activeConversation.assignedToName || 'another rep'} — admin takeover required`
-                          : hasPaymentConfigured
-                            ? 'Send scannable QR & payment link in chat'
-                            : 'Configure Payment QR in Store Setup & Channels first'
-                      }
-                      className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-[34px] px-3 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs font-semibold text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-50 transition-colors whitespace-nowrap"
-                    >
-                      <QrCode className="w-3.5 h-3.5 text-[#2563EB]" />
-                      <span>{sendingQr ? 'Sending QR...' : 'Share Payment QR'}</span>
-                    </button>
-
-                    {products.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowShareProductBar((prev) => !prev)}
-                        disabled={ownedByOther || sendingProductLink}
-                        aria-expanded={showShareProductBar}
-                        title="Share a hosted single-product checkout link with QR & COD"
-                        className={`inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-[34px] px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 ${
-                          showShareProductBar
-                            ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
-                            : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#0F172A] hover:bg-[#F1F5F9]'
-                        }`}
-                      >
-                        <Link2 className="w-3.5 h-3.5 text-[#2563EB]" />
-                        <span>Share Product Link</span>
-                      </button>
-                    )}
-                  </div>
+                    <option value="auto">Lang: Auto</option>
+                    <option value="roman_nepali">Romanized Nepali</option>
+                    <option value="hinglish">Hinglish</option>
+                    <option value="nepali_devanagari">नेपाली (Nepali)</option>
+                    <option value="english">English</option>
+                  </select>
                 </div>
 
                 {aiDraftMeta && (
-                  <span className="text-[11px] text-[#475569] truncate max-w-[260px]">
+                  <div className="text-[11px] text-[#475569] truncate">
                     {aiDraftMeta.summaryNote}
-                  </span>
+                  </div>
                 )}
               </div>
 
@@ -3208,12 +3353,23 @@ export const InboxView: React.FC<InboxViewProps> = ({
         />
       </div>
 
-      {/* Column 3: Open Orders, Quick Order & Customer Inspector */}
+      {/* Mobile Slide-Up Backdrop for Quick Order & Customer Inspector */}
+      {mobileThreadOpen && mobileDetailTab === 'order' && (
+        <div
+          aria-hidden="true"
+          onClick={() => setMobileDetailTab('chat')}
+          className="lg:hidden fixed inset-0 z-30 bg-[#0F172A]/35 backdrop-blur-[1px]"
+        />
+      )}
+
+      {/* Column 3: Open Orders, Quick Order & Customer Inspector (Half-height bottom sheet on mobile so chat stays visible) */}
       <aside
         style={{ ['--inspector-w' as string]: `${inspectorWidth}px` } as React.CSSProperties}
         className={`bg-white flex-col overflow-hidden min-h-0 min-w-0 ${
           mobileThreadOpen && mobileDetailTab === 'order'
-            ? 'flex h-[100dvh] border-0 rounded-none lg:border lg:border-[#E2E8F0] lg:rounded-xl lg:h-full lg:w-[var(--inspector-w)] lg:shrink-0'
+            ? `flex fixed inset-x-0 bottom-0 z-40 border-t border-[#E2E8F0] rounded-t-2xl shadow-[0_-12px_32px_rgba(15,23,42,0.16)] lg:static lg:z-auto lg:shadow-none lg:border lg:border-[#E2E8F0] lg:rounded-xl lg:h-full lg:w-[var(--inspector-w)] lg:shrink-0 ${
+                mobileOrderDrawerExpanded ? 'h-[100dvh] rounded-none' : 'h-[64dvh]'
+              }`
             : 'hidden lg:flex lg:border lg:border-[#E2E8F0] lg:rounded-xl lg:h-full lg:w-[var(--inspector-w)] lg:shrink-0'
         }`}
       >
@@ -3223,52 +3379,37 @@ export const InboxView: React.FC<InboxViewProps> = ({
           </div>
         ) : (
           <>
-            {/* Mobile Sticky Thread Header when viewing Order & Customer tab */}
-            <div className="lg:hidden h-[52px] px-2.5 border-b border-[#E2E8F0] bg-white flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-1 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => onCloseMobileThread?.()}
-                  aria-label="Back to conversations"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-[#0F172A] hover:bg-[#F8FAFC] shrink-0"
-                >
-                  <ArrowLeft className="w-5 h-5" />
-                </button>
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold text-[#0F172A] truncate leading-tight">
-                    {activeConversation.customerName}
-                  </div>
-                  <div className="text-[11px] text-[#64748B] truncate leading-tight">
-                    Orders &amp; Customer Info
-                  </div>
+            {/* Mobile Slide-Up Sheet Header (Keeps recent chat visible above sheet) */}
+            <div className="lg:hidden px-3 py-2 border-b border-[#E2E8F0] bg-white flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-[#0F172A] truncate leading-tight">
+                  {activeConversation.customerName}
+                </div>
+                <div className="text-[11px] text-[#64748B] truncate leading-tight">
+                  Orders &amp; Customer Info
                 </div>
               </div>
 
-              <div className="flex items-center p-0.5 bg-[#F1F5F9] rounded-lg shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setMobileDetailTab('chat')}
-                  className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
-                    mobileDetailTab === 'chat'
-                      ? 'bg-white text-[#0F172A] shadow-xs'
-                      : 'text-[#64748B]'
-                  }`}
+                  onClick={() => setMobileOrderDrawerExpanded((prev) => !prev)}
+                  aria-label={mobileOrderDrawerExpanded ? 'Collapse sheet to half height' : 'Expand sheet full screen'}
+                  className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#475569] hover:text-[#0F172A]"
                 >
-                  Chat
+                  {mobileOrderDrawerExpanded ? (
+                    <Minimize2 className="w-4 h-4" />
+                  ) : (
+                    <Maximize2 className="w-4 h-4" />
+                  )}
                 </button>
                 <button
                   type="button"
-                  onClick={() => setMobileDetailTab('order')}
-                  className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
-                    mobileDetailTab === 'order'
-                      ? 'bg-white text-[#0F172A] shadow-xs'
-                      : 'text-[#64748B]'
-                  }`}
+                  onClick={() => setMobileDetailTab('chat')}
+                  aria-label="Back to chat"
+                  className="min-h-[38px] px-3 py-1 rounded-lg bg-[#0F172A] text-white text-xs font-semibold hover:bg-[#1E293B]"
                 >
-                  Order
-                  {openCustomerOrders.length + matchingPendingCheckouts.length > 0
-                    ? ` (${openCustomerOrders.length + matchingPendingCheckouts.length})`
-                    : ''}
+                  Done
                 </button>
               </div>
             </div>
@@ -3631,42 +3772,65 @@ export const InboxView: React.FC<InboxViewProps> = ({
                           )}
                         </div>
 
-                        <div className="grid grid-cols-2 gap-2.5">
+                        <div className="space-y-2">
                           <div>
                             <label className="block text-[11px] font-medium text-[#475569] mb-1">
                               Delivery Zone
                             </label>
-                            <select
-                              value={orderZone}
-                              onChange={(e) => applyDeliveryZone(e.target.value as DeliveryZone)}
-                              className="w-full min-h-[40px] lg:min-h-[34px] px-2 py-1 rounded-lg bg-white border border-[#E2E8F0] text-xs text-[#0F172A]"
-                            >
-                              <option value="inside_valley">
-                                Inside Valley ({formatMoney(store.shippingFee, store.currency)})
-                              </option>
-                              <option value="outside_valley">
-                                Outside Valley ({formatMoney(store.outsideValleyShippingFee ?? store.shippingFee, store.currency)})
-                              </option>
-                              <option value="pickup">Store Pickup (Free)</option>
-                            </select>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(
+                                [
+                                  { id: 'inside_valley', label: 'Inside' },
+                                  { id: 'outside_valley', label: 'Outside' },
+                                  { id: 'pickup', label: 'Pickup' },
+                                ] as const
+                              ).map((z) => (
+                                <button
+                                  key={z.id}
+                                  type="button"
+                                  onClick={() => applyDeliveryZone(z.id)}
+                                  className={`min-h-[38px] lg:min-h-[32px] px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                                    orderZone === z.id
+                                      ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8] font-semibold'
+                                      : 'bg-white border-[#E2E8F0] text-[#475569]'
+                                  }`}
+                                >
+                                  {z.label}
+                                </button>
+                              ))}
+                            </div>
                           </div>
 
                           <div>
                             <label className="block text-[11px] font-medium text-[#475569] mb-1">
                               Payment Mode
                             </label>
-                            <select
-                              value={orderPaymentMethod}
-                              onChange={(e) =>
-                                setOrderPaymentMethod(e.target.value as OrderPaymentMethod)
-                              }
-                              className="w-full min-h-[40px] lg:min-h-[34px] px-2 py-1 rounded-lg bg-white border border-[#E2E8F0] text-xs text-[#0F172A]"
-                            >
+                            <div className="grid grid-cols-2 gap-1.5">
                               {store.codEnabled !== false && (
-                                <option value="cod">Cash on Delivery (COD)</option>
+                                <button
+                                  type="button"
+                                  onClick={() => setOrderPaymentMethod('cod')}
+                                  className={`min-h-[38px] lg:min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                                    orderPaymentMethod === 'cod'
+                                      ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8] font-semibold'
+                                      : 'bg-white border-[#E2E8F0] text-[#475569]'
+                                  }`}
+                                >
+                                  Cash on Delivery
+                                </button>
                               )}
-                              <option value="qr_prepaid">QR / Bank Prepaid</option>
-                            </select>
+                              <button
+                                type="button"
+                                onClick={() => setOrderPaymentMethod('qr_prepaid')}
+                                className={`min-h-[38px] lg:min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                                  orderPaymentMethod === 'qr_prepaid'
+                                    ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8] font-semibold'
+                                    : 'bg-white border-[#E2E8F0] text-[#475569]'
+                                } ${store.codEnabled === false ? 'col-span-2' : ''}`}
+                              >
+                                QR / Prepaid
+                              </button>
+                            </div>
                           </div>
                         </div>
 
@@ -3675,14 +3839,32 @@ export const InboxView: React.FC<InboxViewProps> = ({
                             <label className="block text-[11px] font-medium text-[#475569] mb-1">
                               Quantity
                             </label>
-                            <input
-                              type="number"
-                              min={1}
-                              max={100}
-                              value={orderQty}
-                              onChange={(e) => setOrderQty(Math.max(1, Number(e.target.value)))}
-                              className="w-full min-h-[40px] lg:min-h-[34px] px-2.5 py-1 rounded-lg bg-white border border-[#E2E8F0] text-xs font-mono tabular-nums text-[#0F172A]"
-                            />
+                            <div className="flex items-center border border-[#E2E8F0] rounded-lg bg-white overflow-hidden">
+                              <button
+                                type="button"
+                                onClick={() => setOrderQty((q) => Math.max(1, q - 1))}
+                                aria-label="Decrease quantity"
+                                className="min-h-[40px] lg:min-h-[34px] w-10 flex items-center justify-center text-[#0F172A] hover:bg-[#F8FAFC] border-r border-[#E2E8F0]"
+                              >
+                                <Minus className="w-3.5 h-3.5" />
+                              </button>
+                              <input
+                                type="number"
+                                min={1}
+                                max={100}
+                                value={orderQty}
+                                onChange={(e) => setOrderQty(Math.max(1, Number(e.target.value)))}
+                                className="w-full min-h-[40px] lg:min-h-[34px] px-1 py-1 text-center bg-transparent text-xs font-mono tabular-nums text-[#0F172A]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setOrderQty((q) => Math.min(100, q + 1))}
+                                aria-label="Increase quantity"
+                                className="min-h-[40px] lg:min-h-[34px] w-10 flex items-center justify-center text-[#0F172A] hover:bg-[#F8FAFC] border-l border-[#E2E8F0]"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
                           <div>
                             <label className="block text-[11px] font-medium text-[#475569] mb-1">
@@ -3721,7 +3903,9 @@ export const InboxView: React.FC<InboxViewProps> = ({
                             Customer Phone (for Courier)
                           </label>
                           <input
-                            type="text"
+                            type="tel"
+                            inputMode="tel"
+                            autoComplete="tel"
                             value={orderPhone}
                             onChange={(e) => setOrderPhone(e.target.value)}
                             placeholder="e.g. 9841XXXXXX"
@@ -3735,6 +3919,7 @@ export const InboxView: React.FC<InboxViewProps> = ({
                           </label>
                           <input
                             type="text"
+                            autoComplete="street-address"
                             value={orderAddress}
                             onChange={(e) => setOrderAddress(e.target.value)}
                             placeholder="Street, city, landmark..."
@@ -3853,18 +4038,29 @@ export const InboxView: React.FC<InboxViewProps> = ({
                     <span className="font-mono text-[#0F172A] truncate">
                       {custPhone || 'No phone saved'}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setCustomerProfileExpanded((prev) => !prev)}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#2563EB] hover:underline shrink-0"
-                    >
-                      <span>{customerProfileExpanded ? 'Hide Edit' : 'Edit Info'}</span>
-                      <ChevronDown
-                        className={`w-3.5 h-3.5 transition-transform ${
-                          customerProfileExpanded ? 'rotate-180' : ''
-                        }`}
-                      />
-                    </button>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      {custPhone.trim() && (
+                        <a
+                          href={`tel:${custPhone.replace(/[^+\d]/g, '')}`}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#16A34A] hover:underline"
+                        >
+                          <Phone className="w-3 h-3" />
+                          <span>Call</span>
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setCustomerProfileExpanded((prev) => !prev)}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#2563EB] hover:underline shrink-0"
+                      >
+                        <span>{customerProfileExpanded ? 'Hide Edit' : 'Edit Info'}</span>
+                        <ChevronDown
+                          className={`w-3.5 h-3.5 transition-transform ${
+                            customerProfileExpanded ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                   {custAddress && (
                     <div className="text-[11px] text-[#64748B] truncate">{custAddress}</div>
@@ -3896,7 +4092,9 @@ export const InboxView: React.FC<InboxViewProps> = ({
                         Phone Number
                       </label>
                       <input
-                        type="text"
+                        type="tel"
+                        inputMode="tel"
+                        autoComplete="tel"
                         value={custPhone}
                         onChange={(e) => setCustPhone(e.target.value)}
                         placeholder="Add phone number..."
@@ -3910,6 +4108,7 @@ export const InboxView: React.FC<InboxViewProps> = ({
                       </label>
                       <input
                         type="text"
+                        autoComplete="street-address"
                         value={custAddress}
                         onChange={(e) => setCustAddress(e.target.value)}
                         placeholder="Street, city, postal code..."

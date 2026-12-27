@@ -22,9 +22,11 @@ import {
 import {
   buildOrdersReportCsv,
   computeChannelPerformance,
+  computeConversionFunnel,
   computeHeroProduct,
   computeHeroSalesRep,
   computeLiveInboxQueueMetrics,
+  computeRepPerformance,
   computeRepeatBuyerMetrics,
   parseDashboardDate,
 } from '../utils/dashboardMetrics';
@@ -289,6 +291,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
     const heroProduct = computeHeroProduct(confirmedInRange, products);
     const heroSalesRep = computeHeroSalesRep(confirmedInRange, teamRoster);
+    const conversionFunnel = computeConversionFunnel({
+      conversationsInRange,
+      createdInRange,
+      confirmedInRange,
+      shippedInRange,
+    });
+    const repPerformance = computeRepPerformance({
+      ordersInRange: createdInRange,
+      allConversations: conversations,
+      teamRoster,
+      isOrderConfirmedOrPaid,
+    });
 
     // Trend Buckets
     const buckets: ChartBucket[] = [];
@@ -403,6 +417,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       repeatBuyers,
       heroProduct,
       heroSalesRep,
+      conversionFunnel,
+      repPerformance,
       buckets,
     };
   }, [orders, products, teamRoster, conversations, windowBounds, rangePreset]);
@@ -523,7 +539,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <div className="mt-1 text-xl sm:text-2xl font-mono tabular-nums font-bold text-[#0F172A]">
             {formatMoney(report.totalSales, store.currency)}
           </div>
-          <div className="mt-1 text-[11px] text-[#64748B] font-mono tabular-nums truncate">
+          <div className="mt-1 text-[11px] text-[#64748B] font-mono tabular-nums leading-snug">
             Prepaid {formatMoney(report.qrSales, store.currency)} · COD{' '}
             {formatMoney(report.codSales, store.currency)}
             {rangePreset === 'today' && report.yesterdaySales > 0
@@ -540,7 +556,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <div className="mt-1 text-xl sm:text-2xl font-mono tabular-nums font-bold text-[#0F172A]">
             {report.confirmedCount}
           </div>
-          <div className="mt-1 text-[11px] text-[#64748B] font-mono tabular-nums truncate">
+          <div className="mt-1 text-[11px] text-[#64748B] font-mono tabular-nums leading-snug">
             {report.shippedCount} shipped · {report.overallOrderConversionRate}% conv ·{' '}
             {report.repeatBuyers.repeatOrderRate}% repeat
           </div>
@@ -558,7 +574,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           >
             {report.liveInbox.unreadCount} unread
           </div>
-          <div className="mt-1 text-[11px] text-[#64748B] font-mono tabular-nums truncate">
+          <div className="mt-1 text-[11px] text-[#64748B] font-mono tabular-nums leading-snug">
             {report.liveInbox.unassignedUnreadCount} unassigned ·{' '}
             {report.liveInbox.waitingOver30mCount} &gt;30m wait
           </div>
@@ -572,11 +588,98 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <div className="mt-1 text-xl sm:text-2xl font-mono tabular-nums font-bold text-[#DC2626]">
             {formatMoney(report.totalMissedRevenue, store.currency)}
           </div>
-          <div className="mt-1 text-[11px] text-[#64748B] font-mono tabular-nums truncate">
+          <div className="mt-1 text-[11px] text-[#64748B] font-mono tabular-nums leading-snug">
             {report.pendingCount} stalled · {report.cancelledCount} cancelled
           </div>
         </div>
       </div>
+
+      {/* 4-Stage Conversion Funnel */}
+      <section className="bg-white border border-[#E2E8F0] rounded-xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display text-sm font-bold text-[#0F172A]">
+            Conversion Funnel ({windowBounds.label})
+          </h2>
+          <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
+            Inquiries → Orders → Confirmed → Shipped
+          </span>
+        </div>
+
+        {(() => {
+          const maxStage = Math.max(
+            1,
+            report.conversionFunnel.inquiries,
+            report.conversionFunnel.ordersCreated,
+            report.conversionFunnel.confirmedOrders,
+            report.conversionFunnel.shippedOrders
+          );
+          const stages = [
+            {
+              label: 'Inquiries',
+              count: report.conversionFunnel.inquiries,
+              sub: 'Customer chats started',
+              barClass: 'bg-[#64748B]',
+            },
+            {
+              label: 'Orders',
+              count: report.conversionFunnel.ordersCreated,
+              sub:
+                report.conversionFunnel.inquiries > 0
+                  ? `${report.conversionFunnel.inquiryToOrderRate}% of inquiries`
+                  : 'Orders created',
+              barClass: 'bg-[#2563EB]',
+            },
+            {
+              label: 'Confirmed',
+              count: report.conversionFunnel.confirmedOrders,
+              sub:
+                report.conversionFunnel.ordersCreated > 0
+                  ? `${report.conversionFunnel.orderToConfirmRate}% confirmed`
+                  : 'Paid or COD verified',
+              barClass: 'bg-[#16A34A]',
+            },
+            {
+              label: 'Shipped',
+              count: report.conversionFunnel.shippedOrders,
+              sub:
+                report.conversionFunnel.confirmedOrders > 0
+                  ? `${report.conversionFunnel.confirmToShipRate}% dispatched`
+                  : 'Handed to courier',
+              barClass: 'bg-[#0F172A]',
+            },
+          ];
+          return (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              {stages.map((st) => {
+                const widthPct =
+                  st.count > 0 ? Math.max(8, Math.round((st.count / maxStage) * 100)) : 0;
+                return (
+                  <div
+                    key={st.label}
+                    className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] space-y-1.5"
+                  >
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#334155]">{st.label}</span>
+                      <span className="text-base font-mono tabular-nums font-bold text-[#0F172A]">
+                        {st.count}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full bg-[#E2E8F0] rounded-sm overflow-hidden">
+                      <div
+                        style={{ width: `${widthPct}%` }}
+                        className={`h-full ${st.barClass} transition-all`}
+                      />
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                      {st.sub}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+      </section>
 
       {/* Action Queue + Channel Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -933,6 +1036,114 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Sales Rep Performance Leaderboard */}
+      {report.repPerformance.length > 0 && (
+        <section className="bg-white border border-[#E2E8F0] rounded-xl overflow-hidden">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-sm font-bold text-[#0F172A]">
+              Sales Rep Performance ({windowBounds.label})
+            </h2>
+            <span className="text-[11px] text-[#64748B]">
+              Tap any rep to inspect their orders
+            </span>
+          </div>
+
+          <div className="divide-y divide-[#F1F5F9] sm:hidden">
+            {report.repPerformance.map((rep) => {
+              const displayName =
+                rep.uid === currentUserUid ? `${rep.name} (You)` : rep.name;
+              return (
+                <button
+                  key={`${rep.uid}-${rep.name}`}
+                  type="button"
+                  disabled={!rep.uid || !onInspectRepOrders}
+                  onClick={() => rep.uid && onInspectRepOrders?.(rep.uid)}
+                  className="w-full p-3.5 text-left flex items-center justify-between gap-3 hover:bg-[#F8FAFC] disabled:cursor-default"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold text-xs text-[#0F172A] truncate">
+                      {displayName}
+                    </div>
+                    <div className="mt-0.5 text-[11px] font-mono tabular-nums text-[#64748B]">
+                      {rep.activeChats} active chats · {rep.closedOrders} closed ·{' '}
+                      <span className={rep.cancelRate >= 25 ? 'text-[#DC2626] font-semibold' : ''}>
+                        {rep.cancelRate}% cancel
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-right font-mono tabular-nums shrink-0">
+                    <div className="text-xs font-bold text-[#0F172A]">
+                      {formatMoney(rep.revenue, store.currency)}
+                    </div>
+                    {rep.uid && onInspectRepOrders && (
+                      <div className="text-[11px] font-sans font-semibold text-[#2563EB]">
+                        Orders →
+                      </div>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="hidden sm:block overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold text-[#64748B]">
+                  <th className="py-2.5 px-5">Salesperson</th>
+                  <th className="py-2.5 px-4 text-right">Active Chats</th>
+                  <th className="py-2.5 px-4 text-right">Closed Orders</th>
+                  <th className="py-2.5 px-4 text-right">Cancel Rate</th>
+                  <th className="py-2.5 px-5 text-right">Revenue</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F1F5F9] text-xs">
+                {report.repPerformance.map((rep) => {
+                  const displayName =
+                    rep.uid === currentUserUid ? `${rep.name} (You)` : rep.name;
+                  return (
+                    <tr
+                      key={`${rep.uid}-${rep.name}`}
+                      onClick={() => rep.uid && onInspectRepOrders?.(rep.uid)}
+                      className={
+                        rep.uid && onInspectRepOrders
+                          ? 'hover:bg-[#F8FAFC] cursor-pointer'
+                          : undefined
+                      }
+                    >
+                      <td className="py-2.5 px-5 font-semibold text-[#0F172A]">
+                        <span>{displayName}</span>
+                        {rep.role === 'owner' && (
+                          <span className="ml-1.5 text-[10px] font-normal text-[#64748B]">
+                            Owner
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#334155]">
+                        {rep.activeChats}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-medium text-[#0F172A]">
+                        {rep.closedOrders}
+                      </td>
+                      <td
+                        className={`py-2.5 px-4 text-right font-mono tabular-nums ${
+                          rep.cancelRate >= 25 ? 'text-[#DC2626] font-semibold' : 'text-[#64748B]'
+                        }`}
+                      >
+                        {rep.cancelRate}%
+                      </td>
+                      <td className="py-2.5 px-5 text-right font-mono tabular-nums font-bold text-[#0F172A]">
+                        {formatMoney(rep.revenue, store.currency)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Monthly Value & ROI */}
       <section

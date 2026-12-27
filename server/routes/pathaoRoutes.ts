@@ -37,6 +37,8 @@ export function registerPathaoRoutes(
     res.json({
       configured: Boolean(cfg),
       env: cfg?.env ?? 'sandbox',
+      authMode: cfg?.authMode ?? 'oauth',
+      hasRefreshToken: Boolean(cfg?.refreshToken),
       clientId: cfg?.clientId ?? '',
       username: cfg?.username ?? '',
       pathaoStoreId: cfg?.pathaoStoreId ?? '',
@@ -47,6 +49,10 @@ export function registerPathaoRoutes(
     const body = req.body as {
       storeId?: unknown;
       env?: unknown;
+      authMode?: unknown;
+      apiKey?: unknown;
+      accessToken?: unknown;
+      refreshToken?: unknown;
       clientId?: unknown;
       clientSecret?: unknown;
       username?: unknown;
@@ -60,8 +66,18 @@ export function registerPathaoRoutes(
     }
     const { storeId } = access;
     const env: 'sandbox' | 'live' = body?.env === 'live' ? 'live' : 'sandbox';
-    const clientId = typeof body?.clientId === 'string' ? body.clientId.trim().slice(0, 80) : '';
     const existing = getStorePathao(storeId);
+    const rawAccess =
+      typeof body?.accessToken === 'string' && body.accessToken.trim()
+        ? body.accessToken.trim().slice(0, 4000)
+        : typeof body?.apiKey === 'string' && body.apiKey.trim()
+          ? body.apiKey.trim().slice(0, 4000)
+          : '';
+    const rawRefresh =
+      typeof body?.refreshToken === 'string' && body.refreshToken.trim()
+        ? body.refreshToken.trim().slice(0, 4000)
+        : '';
+    const clientId = typeof body?.clientId === 'string' ? body.clientId.trim().slice(0, 80) : '';
     const clientSecret =
       typeof body?.clientSecret === 'string' && body.clientSecret.trim()
         ? body.clientSecret.trim()
@@ -74,23 +90,53 @@ export function registerPathaoRoutes(
     const pathaoStoreId =
       typeof body?.pathaoStoreId === 'string' ? body.pathaoStoreId.trim().slice(0, 80) : '';
 
-    if (env === 'live' && (!clientId || !clientSecret || !username || !password)) {
-      res.status(400).json({
-        ok: false,
-        error:
-          'Client ID, Client Secret, Account Email, and Password are required for Pathao Live mode.',
-      });
-      return;
+    const wantsTokenMode =
+      body?.authMode === 'token' || Boolean(rawAccess || rawRefresh);
+    const accessToken = rawAccess || (wantsTokenMode ? existing?.accessToken || '' : '');
+    const refreshToken = rawRefresh || (wantsTokenMode ? existing?.refreshToken || '' : '');
+
+    if (env === 'live') {
+      if (wantsTokenMode) {
+        if (!accessToken && !(refreshToken && clientId && clientSecret)) {
+          res.status(400).json({
+            ok: false,
+            error:
+              'Pathao API Key (or Refresh Token with Client ID & Secret) is required for Live mode.',
+          });
+          return;
+        }
+      } else if (!clientId || !clientSecret || !username || !password) {
+        res.status(400).json({
+          ok: false,
+          error:
+            'API Key & Refresh Token (or Client ID, Client Secret, Account Email & Password) are required for Pathao Live mode.',
+        });
+        return;
+      }
     }
 
-    const cfg: ConnectedPathaoConfig = {
-      env,
-      clientId: clientId || 'sandbox-merchant-client',
-      clientSecret: clientSecret || 'sandbox-client-secret',
-      username: username || 'merchant@socialdesk.store',
-      password,
-      pathaoStoreId: pathaoStoreId || '1',
-    };
+    const cfg: ConnectedPathaoConfig = wantsTokenMode
+      ? {
+          env,
+          authMode: 'token',
+          clientId,
+          clientSecret,
+          username,
+          password,
+          accessToken: accessToken || (env === 'sandbox' ? 'sandbox-pathao-token' : undefined),
+          refreshToken: refreshToken || undefined,
+          pathaoStoreId: pathaoStoreId || '1',
+          cachedToken: accessToken || undefined,
+        }
+      : {
+          env,
+          authMode: 'oauth',
+          clientId: clientId || 'sandbox-merchant-client',
+          clientSecret: clientSecret || 'sandbox-client-secret',
+          username: username || 'merchant@socialdesk.store',
+          password,
+          pathaoStoreId: pathaoStoreId || '1',
+        };
 
     bindStorePathao(storeId, cfg);
     const sealedToken = sealConnectedPathao(cfg);
@@ -99,6 +145,8 @@ export function registerPathaoRoutes(
       ok: true,
       configured: true,
       env: cfg.env,
+      authMode: cfg.authMode,
+      hasRefreshToken: Boolean(cfg.refreshToken),
       clientId: cfg.clientId,
       username: cfg.username,
       pathaoStoreId: cfg.pathaoStoreId,

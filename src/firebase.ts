@@ -3,6 +3,7 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -33,6 +34,11 @@ export async function registerWithEmail(fullName: string, email: string, passwor
   const cleanedName = fullName.trim();
   if (cleanedName) {
     await updateProfile(credential.user, { displayName: cleanedName });
+  }
+  try {
+    await sendEmailVerification(credential.user);
+  } catch {
+    // Non-fatal if verification email cannot be dispatched immediately
   }
   return credential;
 }

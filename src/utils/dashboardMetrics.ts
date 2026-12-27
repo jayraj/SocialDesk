@@ -55,6 +55,27 @@ export interface HeroSalesRepMetric {
   sales: number;
 }
 
+export interface ConversionFunnelMetrics {
+  inquiries: number;
+  ordersCreated: number;
+  confirmedOrders: number;
+  shippedOrders: number;
+  inquiryToOrderRate: number;
+  orderToConfirmRate: number;
+  confirmToShipRate: number;
+}
+
+export interface RepPerformanceRow {
+  uid: string;
+  name: string;
+  role?: TeamRole;
+  activeChats: number;
+  closedOrders: number;
+  cancelledOrders: number;
+  revenue: number;
+  cancelRate: number;
+}
+
 export function parseDashboardDate(ts: unknown): Date | null {
   if (!ts) return null;
   if (ts instanceof Date) return Number.isNaN(ts.getTime()) ? null : ts;
@@ -366,6 +387,135 @@ export function computeHeroSalesRep(
   }
 
   return best;
+}
+
+export function computeConversionFunnel(params: {
+  conversationsInRange: Conversation[];
+  createdInRange: Order[];
+  confirmedInRange: Order[];
+  shippedInRange: Order[];
+}): ConversionFunnelMetrics {
+  const inquiries = params.conversationsInRange.length;
+  const ordersCreated = params.createdInRange.length;
+  const confirmedOrders = params.confirmedInRange.length;
+  const shippedOrders = params.shippedInRange.length;
+
+  return {
+    inquiries,
+    ordersCreated,
+    confirmedOrders,
+    shippedOrders,
+    inquiryToOrderRate:
+      inquiries > 0 ? Math.min(100, Math.round((ordersCreated / inquiries) * 100)) : 0,
+    orderToConfirmRate:
+      ordersCreated > 0
+        ? Math.min(100, Math.round((confirmedOrders / ordersCreated) * 100))
+        : 0,
+    confirmToShipRate:
+      confirmedOrders > 0
+        ? Math.min(100, Math.round((shippedOrders / confirmedOrders) * 100))
+        : 0,
+  };
+}
+
+export function computeRepPerformance(params: {
+  ordersInRange: Order[];
+  allConversations: Conversation[];
+  teamRoster: SalespersonOption[];
+  isOrderConfirmedOrPaid: (o: Order) => boolean;
+}): RepPerformanceRow[] {
+  const map = new Map<string, RepPerformanceRow>();
+
+  for (const rep of params.teamRoster) {
+    if (!rep.uid) continue;
+    map.set(rep.uid, {
+      uid: rep.uid,
+      name: rep.displayName || rep.email || 'Team Member',
+      role: rep.role,
+      activeChats: 0,
+      closedOrders: 0,
+      cancelledOrders: 0,
+      revenue: 0,
+      cancelRate: 0,
+    });
+  }
+
+  for (const conv of params.allConversations) {
+    if (conv.status === 'resolved') continue;
+    const uid = (conv.assignedToUid || '').trim();
+    if (!uid) continue;
+    let entry = map.get(uid);
+    if (!entry) {
+      entry = {
+        uid,
+        name: conv.assignedToName || 'Team Member',
+        activeChats: 0,
+        closedOrders: 0,
+        cancelledOrders: 0,
+        revenue: 0,
+        cancelRate: 0,
+      };
+      map.set(uid, entry);
+    }
+    entry.activeChats += 1;
+  }
+
+  for (const order of params.ordersInRange) {
+    const uid = (
+      order.confirmedByUid ||
+      order.assignedToUid ||
+      order.createdByUid ||
+      ''
+    ).trim();
+    const rosterMatch = uid ? params.teamRoster.find((r) => r.uid === uid) : undefined;
+    const name = (
+      rosterMatch?.displayName ||
+      order.confirmedByName ||
+      order.assignedToName ||
+      order.createdByName ||
+      ''
+    ).trim();
+
+    if (!uid && !name) continue;
+    const key = uid || `name:${name.toLowerCase()}`;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = {
+        uid,
+        name: name || 'Team Member',
+        role: rosterMatch?.role,
+        activeChats: 0,
+        closedOrders: 0,
+        cancelledOrders: 0,
+        revenue: 0,
+        cancelRate: 0,
+      };
+      map.set(key, entry);
+    }
+    if (order.status === 'cancelled') {
+      entry.cancelledOrders += 1;
+    } else if (params.isOrderConfirmedOrPaid(order)) {
+      entry.closedOrders += 1;
+      entry.revenue += Number(order.total) || 0;
+    }
+  }
+
+  return Array.from(map.values())
+    .filter(
+      (r) => r.activeChats > 0 || r.closedOrders > 0 || r.cancelledOrders > 0 || Boolean(r.role)
+    )
+    .map((r) => {
+      const denom = r.closedOrders + r.cancelledOrders;
+      return {
+        ...r,
+        cancelRate: denom > 0 ? Math.round((r.cancelledOrders / denom) * 100) : 0,
+      };
+    })
+    .sort((a, b) => {
+      if (b.revenue !== a.revenue) return b.revenue - a.revenue;
+      if (b.closedOrders !== a.closedOrders) return b.closedOrders - a.closedOrders;
+      return b.activeChats - a.activeChats;
+    });
 }
 
 function escapeCsvCell(val: string | number): string {

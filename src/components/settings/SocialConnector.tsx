@@ -78,6 +78,7 @@ export const SocialConnector: React.FC<SocialConnectorProps> = ({
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [fbPagesExpanded, setFbPagesExpanded] = useState<boolean>(true);
   const [waPhonesExpanded, setWaPhonesExpanded] = useState<boolean>(true);
+  const [fbPageGuideOpen, setFbPageGuideOpen] = useState<boolean>(false);
 
   const activePageIds =
     connectedPageIds && connectedPageIds.length > 0
@@ -295,6 +296,39 @@ export const SocialConnector: React.FC<SocialConnectorProps> = ({
                     );
                   })}
                 </div>
+              </div>
+            ) : null}
+
+            {!isFbConnected && availablePages.length === 0 ? (
+              <div className="mt-2.5 sm:pl-12">
+                <button
+                  type="button"
+                  aria-expanded={fbPageGuideOpen}
+                  onClick={() => setFbPageGuideOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] text-xs font-medium text-[#2563EB] hover:underline"
+                >
+                  <span>Need a Facebook Page?</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform ${
+                      fbPageGuideOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {fbPageGuideOpen && (
+                  <ol className="mt-2 p-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] space-y-1.5 text-[11px] text-[#475569] leading-relaxed list-decimal list-inside">
+                    <li>
+                      Personal Facebook profiles cannot receive Page DMs or comment sync — create a free{' '}
+                      <span className="font-semibold text-[#0F172A]">Facebook Page</span> for your shop.
+                    </li>
+                    <li>
+                      If you sell on Instagram, link your Instagram Professional account to that Facebook Page.
+                    </li>
+                    <li>
+                      Click <span className="font-semibold text-[#0F172A]">Connect</span> below and tick your Page checkbox in the Meta permission popup.
+                    </li>
+                  </ol>
+                )}
               </div>
             ) : null}
           </div>

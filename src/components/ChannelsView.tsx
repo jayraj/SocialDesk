@@ -12,7 +12,6 @@ import { ShopBasicsTab } from './settings/ShopBasicsTab';
 import { SocialChannelsTab } from './settings/SocialChannelsTab';
 import { PaymentSetupTab } from './settings/PaymentSetupTab';
 import type { SocialWhatsAppOption } from './settings/SocialConnector';
-import { OnboardingWizard } from './settings/OnboardingWizard';
 import { getEffectivePlanState } from '../config/plans';
 import { countConnectedSocialChannels } from '../utils/planLimits';
 import { auth } from '../firebase';
@@ -22,6 +21,7 @@ import {
   clearStoreSealedMetaConnection,
   clearStoreSealedPathaoConnection,
   clearStoreSealedWhatsAppConnection,
+  loadStoreSealedCourierConnection,
   loadStoreSealedEsewaConnection,
   loadStoreSealedKhaltiConnection,
   loadStoreSealedMetaConnection,
@@ -306,13 +306,22 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   // Store Basics, Language & Comment-to-DM Configuration
   const [storeName, setStoreName] = useState(store.storeName);
   const [storeNameError, setStoreNameError] = useState('');
-  const [currency, setCurrency] = useState<CurrencyCode>(store.currency);
-  const [shippingFee, setShippingFee] = useState(store.shippingFee);
-  const [outsideValleyShippingFee, setOutsideValleyShippingFee] = useState(
-    store.outsideValleyShippingFee ?? store.shippingFee
+  const [currency, setCurrency] = useState<CurrencyCode>(store.currency || 'NPR');
+  const [shippingFee, setShippingFee] = useState<number>(() =>
+    Number.isFinite(Number(store.shippingFee)) ? Number(store.shippingFee) : 0
+  );
+  const [outsideValleyShippingFee, setOutsideValleyShippingFee] = useState<number>(() =>
+    Number.isFinite(Number(store.outsideValleyShippingFee ?? store.shippingFee))
+      ? Number(store.outsideValleyShippingFee ?? store.shippingFee)
+      : 0
+  );
+  const [freeShippingThreshold, setFreeShippingThreshold] = useState<number>(() =>
+    Number.isFinite(Number(store.freeShippingThreshold))
+      ? Math.max(0, Number(store.freeShippingThreshold))
+      : 0
   );
   const [codEnabled, setCodEnabled] = useState<boolean>(store.codEnabled !== false);
-  const [shippingPolicy, setShippingPolicy] = useState(store.shippingPolicy);
+  const [shippingPolicy, setShippingPolicy] = useState<string>(store.shippingPolicy ?? '');
   const [shopLocation, setShopLocation] = useState(store.shopLocation ?? '');
   const [shopMapUrl, setShopMapUrl] = useState(store.shopMapUrl ?? '');
   const [panVatNumber, setPanVatNumber] = useState(store.panVatNumber ?? '');
@@ -337,7 +346,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   const [enabledCouriers, setEnabledCouriers] = useState<string[]>(() =>
     deriveEnabledCouriers(store)
   );
-  const [aiTone, setAiTone] = useState<AiTone>(store.aiTone);
+  const [aiTone, setAiTone] = useState<AiTone>(store.aiTone || 'friendly');
   const [replyLanguage, setReplyLanguage] = useState<ReplyLanguage>(store.replyLanguage ?? 'auto');
 
   const [commentTriggerEnabled, setCommentTriggerEnabled] = useState<boolean>(
@@ -382,6 +391,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
   );
   const [decodingQr, setDecodingQr] = useState(false);
   const [savingStore, setSavingStore] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // eSewa ePay v2 Automated Checkout State (secretKey stays write-only & server-side)
   const [esewaEnv, setEsewaEnv] = useState<EsewaEnv>(store.esewaEnv === 'live' ? 'live' : 'sandbox');
@@ -434,18 +444,27 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
 
   useEffect(() => {
     setStoreName(store.storeName);
-    setCurrency(store.currency);
-    setShippingFee(store.shippingFee);
-    setOutsideValleyShippingFee(store.outsideValleyShippingFee ?? store.shippingFee);
+    setCurrency(store.currency || 'NPR');
+    setShippingFee(Number.isFinite(Number(store.shippingFee)) ? Number(store.shippingFee) : 0);
+    setOutsideValleyShippingFee(
+      Number.isFinite(Number(store.outsideValleyShippingFee ?? store.shippingFee))
+        ? Number(store.outsideValleyShippingFee ?? store.shippingFee)
+        : 0
+    );
+    setFreeShippingThreshold(
+      Number.isFinite(Number(store.freeShippingThreshold))
+        ? Math.max(0, Number(store.freeShippingThreshold))
+        : 0
+    );
     setCodEnabled(store.codEnabled !== false);
-    setShippingPolicy(store.shippingPolicy);
+    setShippingPolicy(store.shippingPolicy ?? '');
     setShopLocation(store.shopLocation ?? '');
     setShopMapUrl(store.shopMapUrl ?? '');
     setPanVatNumber(store.panVatNumber ?? '');
     setDefaultCourier(store.defaultCourier !== undefined ? store.defaultCourier : 'Pathao Parcel');
     setCourierContacts(store.courierContacts ?? {});
     setEnabledCouriers(deriveEnabledCouriers(store));
-    setAiTone(store.aiTone);
+    setAiTone(store.aiTone || 'friendly');
     setReplyLanguage(store.replyLanguage ?? 'auto');
     setCommentTriggerEnabled(store.commentTriggerEnabled !== false);
     setCommentReplyMode(store.commentReplyMode ?? 'private_dm');
@@ -485,6 +504,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     store.currency,
     store.shippingFee,
     store.outsideValleyShippingFee,
+    store.freeShippingThreshold,
     store.codEnabled,
     store.shippingPolicy,
     store.shopLocation,
@@ -819,9 +839,28 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${token}`,
               },
-              body: JSON.stringify({ storeId, sealedToken: savedEsewa.sealedToken }),
+              body: JSON.stringify({
+                storeId,
+                sealedToken: savedEsewa.sealedToken,
+                productCode: savedEsewa.productCode || store.esewaProductCode || '',
+                env: store.esewaEnv ?? 'sandbox',
+              }),
             });
-            if (hydrateRes.ok) {
+            const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+              ok?: boolean;
+              keyMismatch?: boolean;
+              error?: string;
+              sealedConnection?: string;
+              productCode?: string;
+            } | null;
+            if (hydrateRes.ok && hydrateData?.ok) {
+              if (hydrateData.sealedConnection) {
+                void saveStoreSealedEsewaConnection(
+                  storeId,
+                  hydrateData.productCode || savedEsewa.productCode || 'EPAYTEST',
+                  hydrateData.sealedConnection
+                );
+              }
               const refreshedEsewa = await fetch(`/api/esewa/status${qs}`, {
                 headers: { Authorization: `Bearer ${token}` },
               });
@@ -832,6 +871,8 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   productCode: string;
                 };
               }
+            } else if (hydrateData?.keyMismatch && hydrateData.error) {
+              setEsewaErrorNotice(hydrateData.error);
             }
           }
         }
@@ -856,7 +897,12 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
               },
               body: JSON.stringify({ storeId, sealedToken: savedKhalti.sealedToken }),
             });
-            if (hydrateRes.ok) {
+            const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+              ok?: boolean;
+              keyMismatch?: boolean;
+              error?: string;
+            } | null;
+            if (hydrateRes.ok && hydrateData?.ok) {
               const refreshedKhalti = await fetch(`/api/khalti/status${qs}`, {
                 headers: { Authorization: `Bearer ${token}` },
               });
@@ -868,6 +914,8 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
                   merchantId: string;
                 };
               }
+            } else if (hydrateData?.keyMismatch && hydrateData.error) {
+              setKhaltiErrorNotice(hydrateData.error);
             }
           }
         }
@@ -911,6 +959,35 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         }
         setPathaoStatus(pathaoData);
       }
+
+      // Best-effort hydration for NCM and Upaya sealed connections on server restart
+      for (const providerId of ['ncm', 'upaya'] as const) {
+        const isEnabled =
+          providerId === 'ncm' ? Boolean(store.ncmEnabled) : Boolean(store.upayaEnabled);
+        if (!isEnabled) continue;
+        try {
+          const stRes = await fetch(`/api/couriers/${providerId}/status${qs}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!stRes.ok) continue;
+          const stData = (await stRes.json()) as { configured?: boolean };
+          if (!stData.configured) {
+            const saved = await loadStoreSealedCourierConnection(storeId, providerId);
+            if (saved?.sealedToken) {
+              await fetch(`/api/couriers/${providerId}/hydrate`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ storeId, sealedToken: saved.sealedToken }),
+              });
+            }
+          }
+        } catch {
+          // Non-fatal hydration retry on next open
+        }
+      }
       return { oauthData, waData };
     } catch {
       // ignore transient fetch errors
@@ -927,6 +1004,8 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     store.esewaEnabled,
     store.khaltiEnabled,
     store.pathaoEnabled,
+    store.ncmEnabled,
+    store.upayaEnabled,
   ]);
 
   useEffect(() => {
@@ -2322,6 +2401,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     if (savingStore) return false;
 
     setStoreNameError('');
+    setSaveError(null);
     setSavingStore(true);
     try {
       const cleanList = (text: string) =>
@@ -2336,37 +2416,119 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       const cleanDeliveryKeywords = cleanList(commentDeliveryKeywordsText);
       const cleanLocationKeywords = cleanList(commentLocationKeywordsText);
 
-      const settingsPayload = {
-        storeName: trimmedName,
-        currency,
-        shippingFee,
-        outsideValleyShippingFee,
-        codEnabled,
-        shippingPolicy,
-        shopLocation: shopLocation.trim(),
-        shopMapUrl: shopMapUrl.trim(),
-        panVatNumber: panVatNumber.trim(),
-        aiTone,
-        replyLanguage,
-        commentTriggerEnabled,
-        commentReplyMode,
-        commentKeywords: cleanGeneralKeywords,
-        commentAutoReplyTemplate,
-        commentPriceKeywords: cleanPriceKeywords,
-        commentPriceTemplate,
-        commentDeliveryKeywords: cleanDeliveryKeywords,
-        commentDeliveryTemplate,
-        commentLocationKeywords: cleanLocationKeywords,
-        commentLocationTemplate,
-        paymentLabel,
-        paymentLinkUrl,
-        paymentQrPayload,
-        paymentInstructions,
-        defaultCourier: defaultCourier.trim(),
-        courierContacts,
-        enabledCouriers,
-        setupCompleted: options?.keepOnboardingOpen ? Boolean(store.setupCompleted) : true,
-      };
+      const arraysEqual = (a: string[], b: string[]) =>
+        a.length === b.length && a.every((v, idx) => v === b[idx]);
+      const contactsDirty =
+        JSON.stringify(courierContacts) !== JSON.stringify(store.courierContacts ?? {});
+      const hasCourierContacts =
+        Object.keys(courierContacts).length > 0 ||
+        Boolean(store.courierContacts && Object.keys(store.courierContacts).length > 0);
+
+      const basicsDirty =
+        trimmedName !== (store.storeName ?? '') ||
+        currency !== (store.currency || 'NPR') ||
+        shopLocation.trim() !== (store.shopLocation ?? '') ||
+        shopMapUrl.trim() !== (store.shopMapUrl ?? '') ||
+        panVatNumber.trim() !== (store.panVatNumber ?? '');
+
+      const channelsDirty =
+        aiTone !== (store.aiTone || 'friendly') ||
+        replyLanguage !== (store.replyLanguage ?? 'auto') ||
+        commentTriggerEnabled !== (store.commentTriggerEnabled !== false) ||
+        commentReplyMode !== (store.commentReplyMode ?? 'private_dm') ||
+        !arraysEqual(cleanGeneralKeywords, store.commentKeywords ?? DEFAULT_GENERAL_KEYWORDS) ||
+        commentAutoReplyTemplate !== (store.commentAutoReplyTemplate ?? DEFAULT_GENERAL_TEMPLATE) ||
+        !arraysEqual(cleanPriceKeywords, store.commentPriceKeywords ?? DEFAULT_PRICE_KEYWORDS) ||
+        commentPriceTemplate !== (store.commentPriceTemplate ?? DEFAULT_PRICE_TEMPLATE) ||
+        !arraysEqual(
+          cleanDeliveryKeywords,
+          store.commentDeliveryKeywords ?? DEFAULT_DELIVERY_KEYWORDS
+        ) ||
+        commentDeliveryTemplate !==
+          (store.commentDeliveryTemplate ?? DEFAULT_DELIVERY_TEMPLATE) ||
+        !arraysEqual(
+          cleanLocationKeywords,
+          store.commentLocationKeywords ?? DEFAULT_LOCATION_KEYWORDS
+        ) ||
+        commentLocationTemplate !==
+          (store.commentLocationTemplate ?? DEFAULT_LOCATION_TEMPLATE);
+
+      const shippingDirty =
+        codEnabled !== (store.codEnabled !== false) ||
+        shippingFee !==
+          (Number.isFinite(Number(store.shippingFee)) ? Number(store.shippingFee) : 0) ||
+        outsideValleyShippingFee !==
+          (Number.isFinite(Number(store.outsideValleyShippingFee ?? store.shippingFee))
+            ? Number(store.outsideValleyShippingFee ?? store.shippingFee)
+            : 0) ||
+        freeShippingThreshold !==
+          (Number.isFinite(Number(store.freeShippingThreshold))
+            ? Math.max(0, Number(store.freeShippingThreshold))
+            : 0) ||
+        shippingPolicy !== (store.shippingPolicy ?? '') ||
+        defaultCourier.trim() !==
+          (store.defaultCourier !== undefined ? store.defaultCourier : 'Pathao Parcel') ||
+        !arraysEqual(enabledCouriers, deriveEnabledCouriers(store)) ||
+        contactsDirty;
+
+      const paymentDirty =
+        codEnabled !== (store.codEnabled !== false) ||
+        paymentLabel !== (store.paymentLabel ?? '') ||
+        paymentLinkUrl !== (store.paymentLinkUrl ?? '') ||
+        paymentQrPayload !== (store.paymentQrPayload ?? '') ||
+        paymentInstructions !== (store.paymentInstructions ?? '');
+
+      const settingsPayload: Parameters<typeof updateStoreSettings>[1] = {};
+
+      if (activeTab === 'basics' || basicsDirty) {
+        settingsPayload.storeName = trimmedName;
+        settingsPayload.currency = currency;
+        settingsPayload.shopLocation = shopLocation.trim();
+        settingsPayload.shopMapUrl = shopMapUrl.trim();
+        settingsPayload.panVatNumber = panVatNumber.trim();
+      }
+      if (activeTab === 'channels' || channelsDirty) {
+        settingsPayload.aiTone = aiTone;
+        settingsPayload.replyLanguage = replyLanguage;
+        settingsPayload.commentTriggerEnabled = commentTriggerEnabled;
+        settingsPayload.commentReplyMode = commentReplyMode;
+        settingsPayload.commentKeywords = cleanGeneralKeywords;
+        settingsPayload.commentAutoReplyTemplate = commentAutoReplyTemplate;
+        settingsPayload.commentPriceKeywords = cleanPriceKeywords;
+        settingsPayload.commentPriceTemplate = commentPriceTemplate;
+        settingsPayload.commentDeliveryKeywords = cleanDeliveryKeywords;
+        settingsPayload.commentDeliveryTemplate = commentDeliveryTemplate;
+        settingsPayload.commentLocationKeywords = cleanLocationKeywords;
+        settingsPayload.commentLocationTemplate = commentLocationTemplate;
+      }
+      if (activeTab === 'shipping' || shippingDirty) {
+        settingsPayload.codEnabled = codEnabled;
+        settingsPayload.shippingFee = shippingFee;
+        settingsPayload.outsideValleyShippingFee = outsideValleyShippingFee;
+        settingsPayload.freeShippingThreshold = freeShippingThreshold;
+        settingsPayload.shippingPolicy = shippingPolicy;
+        settingsPayload.defaultCourier = defaultCourier.trim();
+        settingsPayload.enabledCouriers = enabledCouriers;
+        if (hasCourierContacts || contactsDirty) {
+          settingsPayload.courierContacts = courierContacts;
+        }
+      }
+      if (activeTab === 'payment' || paymentDirty) {
+        settingsPayload.codEnabled = codEnabled;
+        settingsPayload.paymentLabel = paymentLabel;
+        settingsPayload.paymentLinkUrl = paymentLinkUrl;
+        settingsPayload.paymentQrPayload = paymentQrPayload;
+        settingsPayload.paymentInstructions = paymentInstructions;
+      }
+
+      const nextSetupCompleted = options?.finishOnboarding
+        ? true
+        : onboardingMode || options?.keepOnboardingOpen
+          ? Boolean(store.setupCompleted)
+          : true;
+      if (options?.finishOnboarding || nextSetupCompleted !== Boolean(store.setupCompleted)) {
+        settingsPayload.setupCompleted = nextSetupCompleted;
+      }
 
       if (isDemo) {
         onDemoUpdateStore?.(settingsPayload);
@@ -2375,6 +2537,9 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
             ? 'Shop basics saved in demo session.'
             : 'Saved in demo session. Sign in with Google to persist to your live store.'
         );
+        if (options?.nextTab) {
+          setActiveTab(options.nextTab);
+        }
         if (options?.finishOnboarding) {
           onSetupCompleted?.();
         }
@@ -2384,7 +2549,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       await updateStoreSettings(storeId, settingsPayload);
 
       const currentUser = auth.currentUser;
-      if (currentUser) {
+      if (currentUser && (activeTab === 'channels' || channelsDirty || basicsDirty)) {
         try {
           const token = await currentUser.getIdToken();
           await fetch('/api/channels/trigger-config', {
@@ -2430,8 +2595,45 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         onShowToast('Store configuration saved.');
       }
       return true;
-    } catch {
-      onShowToast('Could not save store details. Please try again.');
+    } catch (err) {
+      console.error('[ChannelsView] saveConfiguration error:', err);
+      const raw = err instanceof Error ? err.message : '';
+      let parsedMessage = 'Could not save store details. Please try again.';
+      try {
+        const info = JSON.parse(raw) as {
+          error?: string;
+          path?: string | null;
+          authInfo?: {
+            userId?: string | null;
+            email?: string | null;
+            emailVerified?: boolean | null;
+          };
+        };
+        if (
+          info?.authInfo?.emailVerified === false ||
+          info?.error?.includes('tokenVerified=false')
+        ) {
+          parsedMessage =
+            'Your email address is not verified yet. Please verify your email or sign in with a verified Google account, then try saving again.';
+        } else if (
+          info?.authInfo?.userId &&
+          info?.path &&
+          info.path.startsWith('stores/') &&
+          info.path !== `stores/${info.authInfo.userId}`
+        ) {
+          parsedMessage =
+            'Permission check failed: only the shop owner account can modify store settings.';
+        } else if (info?.error) {
+          parsedMessage = `Could not save store details: ${info.error}${info.path ? ` (${info.path})` : ''}`;
+        }
+      } catch {
+        if (raw.toLowerCase().includes('missing or insufficient permissions') || raw.toLowerCase().includes('permission')) {
+          parsedMessage =
+            'Could not save store details (permission check failed). Please sign in with a verified Google account or refresh and try again.';
+        }
+      }
+      setSaveError(parsedMessage);
+      onShowToast(parsedMessage);
       return false;
     } finally {
       setSavingStore(false);
@@ -2484,6 +2686,32 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     Number(hasQrReady) +
     Number(Boolean(store.esewaEnabled)) +
     Number(Boolean(store.khaltiEnabled));
+
+  const savedEnabledCouriers = deriveEnabledCouriers(store);
+  const isShippingDirty =
+    codEnabled !== (store.codEnabled !== false) ||
+    shippingFee !== (Number.isFinite(Number(store.shippingFee)) ? Number(store.shippingFee) : 0) ||
+    outsideValleyShippingFee !==
+      (Number.isFinite(Number(store.outsideValleyShippingFee ?? store.shippingFee))
+        ? Number(store.outsideValleyShippingFee ?? store.shippingFee)
+        : 0) ||
+    freeShippingThreshold !==
+      (Number.isFinite(Number(store.freeShippingThreshold))
+        ? Math.max(0, Number(store.freeShippingThreshold))
+        : 0) ||
+    shippingPolicy !== (store.shippingPolicy ?? '') ||
+    defaultCourier.trim() !==
+      (store.defaultCourier !== undefined ? store.defaultCourier : 'Pathao Parcel') ||
+    enabledCouriers.length !== savedEnabledCouriers.length ||
+    enabledCouriers.some((v, idx) => v !== savedEnabledCouriers[idx]) ||
+    JSON.stringify(courierContacts) !== JSON.stringify(store.courierContacts ?? {});
+
+  const isPaymentDirty =
+    codEnabled !== (store.codEnabled !== false) ||
+    paymentLabel !== (store.paymentLabel ?? '') ||
+    paymentLinkUrl !== (store.paymentLinkUrl ?? '') ||
+    paymentQrPayload !== (store.paymentQrPayload ?? '') ||
+    paymentInstructions !== (store.paymentInstructions ?? '');
 
   const tabs: Array<{
     id: SetupTabId;
@@ -2600,63 +2828,35 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
     onDisconnectAll: () => void handleDisconnectMeta('all'),
   };
 
-  if (onboardingMode) {
-    return (
-      <OnboardingWizard
-        storeName={storeName}
-        storeNameError={storeNameError}
-        onStoreNameChange={(v) => {
-          setStoreName(v);
-          if (storeNameError && v.trim()) setStoreNameError('');
-        }}
-        currency={currency}
-        onCurrencyChange={setCurrency}
-        shippingFee={shippingFee}
-        onShippingFeeChange={setShippingFee}
-        outsideValleyShippingFee={outsideValleyShippingFee}
-        onOutsideValleyShippingFeeChange={setOutsideValleyShippingFee}
-        savingStore={savingStore}
-        hasOriginMismatch={hasOriginMismatch}
-        expectedOrigin={expectedOrigin}
-        metaConfigured={metaConnectorProps.configured}
-        facebook={metaConnectorProps.facebook}
-        instagram={metaConnectorProps.instagram}
-        whatsapp={metaConnectorProps.whatsapp}
-        availablePages={metaConnectorProps.availablePages}
-        connectedPageIds={metaConnectorProps.connectedPageIds}
-        availablePhones={metaConnectorProps.availablePhones}
-        connectingOAuth={metaConnectorProps.connecting}
-        bindingPage={metaConnectorProps.bindingPage}
-        bindingPhone={metaConnectorProps.bindingPhone}
-        disconnecting={metaConnectorProps.disconnecting}
-        errorNotice={metaConnectorProps.errorNotice}
-        connectedChannelCount={connectedChannelCount}
-        onConnectMeta={metaConnectorProps.onConnectMeta}
-        onCancelConnect={metaConnectorProps.onCancelConnect}
-        onTogglePage={metaConnectorProps.onTogglePage}
-        onSelectPage={metaConnectorProps.onSelectPage}
-        onSelectPhone={metaConnectorProps.onSelectPhone}
-        onDisconnectAll={metaConnectorProps.onDisconnectAll}
-        onSaveBasics={() => saveConfiguration({ keepOnboardingOpen: true })}
-        onFinishOnboarding={async () => {
-          await saveConfiguration({ finishOnboarding: true });
-        }}
-      />
-    );
-  }
-
   return (
     <div className="max-w-4xl mx-auto space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
+          {onboardingMode && (
+            <div className="text-[11px] font-mono uppercase tracking-wider text-[#2563EB] font-semibold">
+              Quick Setup · 4 Steps
+            </div>
+          )}
           <h1 className="font-display text-base sm:text-lg font-semibold text-[#0F172A]">
-            Store Settings
+            {onboardingMode ? 'Set up your social shop' : 'Store Settings'}
           </h1>
           <p className="text-xs text-[#64748B] mt-0.5">
-            {storeName.trim() || 'Your Store'} · {currency}
+            {onboardingMode
+              ? 'Complete these four quick steps to configure your shop, channels, delivery, and payments.'
+              : `${storeName.trim() || 'Your Store'} · ${currency}`}
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {onboardingMode && (
+            <button
+              type="button"
+              onClick={() => void saveConfiguration({ finishOnboarding: true })}
+              disabled={savingStore || !storeName.trim()}
+              className="min-h-[40px] sm:min-h-[36px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-xs font-medium text-[#475569] hover:text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-40 whitespace-nowrap"
+            >
+              Skip to Inbox
+            </button>
+          )}
           {isDemo && (
             <button
               type="button"
@@ -2667,7 +2867,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
               <span>Test Simulator</span>
             </button>
           )}
-          {onOpenSetupGuide && (
+          {!onboardingMode && onOpenSetupGuide && (
             <button
               type="button"
               onClick={onOpenSetupGuide}
@@ -2727,6 +2927,22 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
         })}
       </nav>
 
+      {saveError && (
+        <div
+          role="alert"
+          className="px-4 py-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] flex items-start justify-between gap-3"
+        >
+          <span className="leading-relaxed">{saveError}</span>
+          <button
+            type="button"
+            onClick={() => setSaveError(null)}
+            className="text-[11px] font-semibold text-[#B91C1C] hover:underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* TAB 1: SHOP DETAILS */}
       {activeTab === 'basics' && (
         <ShopBasicsTab
@@ -2764,6 +2980,12 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       {activeTab === 'shipping' && (
         <ShippingSetupTab
           storeId={storeId}
+          store={store}
+          isDemo={isDemo}
+          onCourierPatch={(patch) => {
+            if (isDemo) onDemoUpdateStore?.(patch);
+            void fetchStatus();
+          }}
           currency={currency}
           codEnabled={codEnabled}
           onCodEnabledChange={setCodEnabled}
@@ -2771,6 +2993,8 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
           onShippingFeeChange={setShippingFee}
           outsideValleyShippingFee={outsideValleyShippingFee}
           onOutsideValleyShippingFeeChange={setOutsideValleyShippingFee}
+          freeShippingThreshold={freeShippingThreshold}
+          onFreeShippingThresholdChange={setFreeShippingThreshold}
           shippingPolicy={shippingPolicy}
           onShippingPolicyChange={setShippingPolicy}
           defaultPolicyPreset={NEPAL_FAQ_PRESET}
@@ -2791,11 +3015,6 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
             }
             try {
               await updateStoreSettings(storeId, {
-                storeName: store.storeName,
-                currency: store.currency,
-                shippingFee: store.shippingFee,
-                shippingPolicy: store.shippingPolicy,
-                aiTone: store.aiTone,
                 enabledCouriers: nextCouriers,
                 defaultCourier: nextDefault,
               });
@@ -2829,6 +3048,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
           onSavePathao={(mode) => void handleSavePathaoConfig(mode)}
           onDisconnectPathao={() => void handleDisablePathao()}
           savingStore={savingStore}
+          hasUnsavedChanges={isShippingDirty}
           onBack={() => setActiveTab('channels')}
           onSaveOnly={() => void saveConfiguration()}
           onSaveAndNext={() => void saveConfiguration({ nextTab: 'payment' })}
@@ -2883,6 +3103,8 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
       {/* TAB 4: PAYMENT */}
       {activeTab === 'payment' && (
         <PaymentSetupTab
+          storeId={storeId}
+          isDemo={isDemo}
           storeName={storeName || store.storeName}
           codEnabled={codEnabled}
           onCodEnabledChange={setCodEnabled}
@@ -2927,6 +3149,7 @@ export const ChannelsView: React.FC<ChannelsViewProps> = ({
           onDisableKhalti={() => void handleDisableKhalti()}
           onboardingMode={onboardingMode}
           savingStore={savingStore}
+          hasUnsavedChanges={isPaymentDirty}
           onBack={() => setActiveTab('shipping')}
           onSave={() =>
             void saveConfiguration(onboardingMode ? { finishOnboarding: true } : undefined)

@@ -19,6 +19,8 @@ import {
   clampMetaMessageText,
   formatMetaErrorMessage,
   isSyntheticIgRecipientId,
+  isValidMetaRecipientId,
+  normalizeMetaRecipientId,
   translateMetaGraphError,
 } from './server/metaConfig.ts';
 import {
@@ -82,8 +84,16 @@ import {
   recordDataDeletion,
 } from './server/dataDeletionLedger.ts';
 import { registerMediaAndQrRoutes } from './server/routes/mediaRoutes.ts';
+import { registerCourierRoutes } from './server/routes/courierRoutes.ts';
 import { registerPathaoRoutes } from './server/routes/pathaoRoutes.ts';
+import { registerPushRoutes } from './server/routes/pushRoutes.ts';
+import { registerCheckoutDraftRoutes } from './server/routes/checkoutDraftRoutes.ts';
 import { registerSocialConnectRoutes } from './server/routes/socialConnectRoutes.ts';
+import { computeEffectiveShippingFee } from './src/utils/shippingThreshold.ts';
+import {
+  buildIncomingMessagePushPayload,
+  sendStorePushNotification,
+} from './server/pushNotifications.ts';
 import {
   matchCommentAutoReply,
   resolveProductAndVariantFromComment,
@@ -357,6 +367,20 @@ function pushStoreWebhookEvent(normalized: WebhookEventRecord): void {
     pendingList.shift();
   }
   pendingWebhookEventsByStore.set(normalized.storeId, pendingList);
+
+  if (!normalized.autoReplied) {
+    void sendStorePushNotification(
+      normalized.storeId,
+      buildIncomingMessagePushPayload({
+        channel: normalized.channel,
+        sourceType: normalized.sourceType,
+        senderName: normalized.senderName,
+        text: normalized.text,
+      })
+    ).catch((err) => {
+      console.warn('[WebPush] Inbound event push warning:', err);
+    });
+  }
 }
 
 function checkStoreAiRateLimit(storeId: string): {
@@ -537,48 +561,106 @@ async function fetchExternalImageSafely(
 async function lookupMetaSenderName(
   senderId: string,
   channel: 'facebook' | 'instagram',
-  entityId?: string
+  entityId?: string,
+  commentId?: string
 ): Promise<string> {
   const fallback =
     channel === 'instagram'
       ? `Instagram Shopper (${senderId.slice(-4)})`
       : `Facebook Shopper (${senderId.slice(-4)})`;
-  const pageToken = resolveMetaPageTokenByEntityId(entityId);
+  const pageToken = resolveMetaPageTokenByEntityId(entityId, channel);
   if (!pageToken || !/^[a-zA-Z0-9_-]+$/.test(senderId)) {
     return fallback;
   }
+  const pickFbName = (data: { name?: string; first_name?: string; last_name?: string }): string => {
+    const full = typeof data.name === 'string' ? data.name.trim() : '';
+    if (full) return full.slice(0, 90);
+    const composed = `${data.first_name ?? ''} ${data.last_name ?? ''}`.trim();
+    return composed ? composed.slice(0, 90) : '';
+  };
   try {
-    const url = new URL(`${META_GRAPH_BASE_URL}/${encodeURIComponent(senderId)}`);
-    url.searchParams.set('fields', 'name,username');
-    url.searchParams.set('access_token', pageToken);
-    const resp = await fetch(url.toString());
-    if (resp.ok) {
-      const data = (await resp.json()) as { name?: string; username?: string };
-      if (typeof data.name === 'string' && data.name.trim()) {
-        return data.name.trim().slice(0, 90);
+    if (channel === 'instagram') {
+      for (const fields of ['name,username', 'username']) {
+        const url = new URL(`${META_GRAPH_BASE_URL}/${encodeURIComponent(senderId)}`);
+        url.searchParams.set('fields', fields);
+        url.searchParams.set('access_token', pageToken);
+        const resp = await fetch(url.toString());
+        if (resp.ok) {
+          const data = (await resp.json()) as { name?: string; username?: string };
+          if (typeof data.name === 'string' && data.name.trim()) {
+            return data.name.trim().slice(0, 90);
+          }
+          if (typeof data.username === 'string' && data.username.trim()) {
+            return `@${data.username.replace(/^@/, '').trim().slice(0, 75)}`;
+          }
+        }
       }
-      if (typeof data.username === 'string' && data.username.trim()) {
-        return `@${data.username.trim().slice(0, 75)}`;
+    } else {
+      for (const fields of ['first_name,last_name,name', 'name']) {
+        const url = new URL(`${META_GRAPH_BASE_URL}/${encodeURIComponent(senderId)}`);
+        url.searchParams.set('fields', fields);
+        url.searchParams.set('access_token', pageToken);
+        const resp = await fetch(url.toString());
+        if (resp.ok) {
+          const data = (await resp.json()) as {
+            name?: string;
+            first_name?: string;
+            last_name?: string;
+          };
+          const resolved = pickFbName(data);
+          if (resolved) return resolved;
+        }
+      }
+      if (commentId && /^[a-zA-Z0-9_-]+$/.test(commentId) && commentId !== senderId) {
+        const cUrl = new URL(`${META_GRAPH_BASE_URL}/${encodeURIComponent(commentId)}`);
+        cUrl.searchParams.set('fields', 'from{id,name}');
+        cUrl.searchParams.set('access_token', pageToken);
+        const cRes = await fetch(cUrl.toString());
+        if (cRes.ok) {
+          const cData = (await cRes.json()) as { from?: { name?: string } };
+          if (typeof cData.from?.name === 'string' && cData.from.name.trim()) {
+            return cData.from.name.trim().slice(0, 90);
+          }
+        }
       }
     }
-    if (channel === 'facebook' && entityId && /^[a-zA-Z0-9_-]+$/.test(entityId)) {
-      const convUrl = new URL(
-        `${META_GRAPH_BASE_URL}/${encodeURIComponent(entityId)}/conversations`
-      );
-      convUrl.searchParams.set('platform', 'messenger');
-      convUrl.searchParams.set('user_id', senderId);
-      convUrl.searchParams.set('fields', 'participants');
-      convUrl.searchParams.set('access_token', pageToken);
-      const convRes = await fetch(convUrl.toString());
-      if (convRes.ok) {
-        const convJson = (await convRes.json()) as {
-          data?: Array<{ participants?: { data?: Array<{ id?: string; name?: string }> } }>;
-        };
-        const match = convJson.data?.[0]?.participants?.data?.find(
-          (p) => p.id === senderId && typeof p.name === 'string' && p.name.trim()
+
+    const convPageId =
+      channel === 'instagram'
+        ? resolveMetaPageId(undefined, entityId, 'instagram') || entityId
+        : entityId;
+    if (convPageId && /^[a-zA-Z0-9_-]+$/.test(convPageId)) {
+      const platform = channel === 'instagram' ? 'instagram' : 'messenger';
+      const participantFields =
+        channel === 'instagram' ? 'participants{id,name,username}' : 'participants';
+      for (const withUserFilter of [true, false]) {
+        const convUrl = new URL(
+          `${META_GRAPH_BASE_URL}/${encodeURIComponent(convPageId)}/conversations`
         );
-        if (match?.name) {
-          return match.name.trim().slice(0, 90);
+        convUrl.searchParams.set('platform', platform);
+        if (withUserFilter) {
+          convUrl.searchParams.set('user_id', senderId);
+        } else {
+          convUrl.searchParams.set('limit', '15');
+        }
+        convUrl.searchParams.set('fields', participantFields);
+        convUrl.searchParams.set('access_token', pageToken);
+        const convRes = await fetch(convUrl.toString());
+        if (!convRes.ok) continue;
+        const convJson = (await convRes.json()) as {
+          data?: Array<{
+            participants?: { data?: Array<{ id?: string; name?: string; username?: string }> };
+          }>;
+        };
+        for (const conv of convJson.data ?? []) {
+          const match = conv.participants?.data?.find((p) => p.id === senderId);
+          if (!match) continue;
+          if (typeof match.name === 'string' && match.name.trim()) {
+            return match.name.trim().slice(0, 90);
+          }
+          if (typeof match.username === 'string' && match.username.trim()) {
+            return `@${match.username.replace(/^@/, '').trim().slice(0, 75)}`;
+          }
         }
       }
     }
@@ -609,10 +691,24 @@ async function dispatchMetaGraphMessage(params: {
   const url = new URL(`${META_GRAPH_BASE_URL}/${endpointNode}/messages`);
   url.searchParams.set('access_token', params.pageToken);
   const isCommentReply = Boolean(params.commentId?.trim());
+  const cleanRecipientId = normalizeMetaRecipientId(params.recipientId);
+  if (!isCommentReply && !isValidMetaRecipientId(cleanRecipientId)) {
+    const translated = translateMetaGraphError({
+      code: 100,
+      message: 'Param recipient[id] must be a valid ID string',
+      isCommentReply: false,
+    });
+    return {
+      ok: false,
+      statusCode: 400,
+      errorCode: 100,
+      error: formatMetaErrorMessage(translated),
+    };
+  }
   const clampedText = clampMetaMessageText(params.text, params.channel, 'dm');
   const recipientObj = isCommentReply
     ? { comment_id: params.commentId!.trim() }
-    : { id: (params.recipientId ?? '').trim() };
+    : { id: cleanRecipientId };
   const payloadBody = isCommentReply
     ? {
         recipient: recipientObj,
@@ -657,14 +753,14 @@ async function dispatchMetaGraphMessage(params: {
 
   let imageAttached = false;
   let imageNotice: string | undefined;
-  if (params.imageUrl && params.recipientId?.trim() && !isCommentReply) {
+  if (params.imageUrl && cleanRecipientId && !isCommentReply) {
     try {
       const imgResp = await fetch(url.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messaging_type: 'RESPONSE',
-          recipient: { id: params.recipientId.trim() },
+          recipient: { id: cleanRecipientId },
           message: {
             attachment: {
               type: 'image',
@@ -1113,6 +1209,9 @@ async function startServer(): Promise<void> {
   });
   registerMediaAndQrRoutes(app, { verifyStoreAccess, getAppUrl });
   registerPathaoRoutes(app, { verifyStoreAccess });
+  registerCourierRoutes(app, { verifyStoreAccess });
+  registerPushRoutes(app, { verifyStoreAccess });
+  registerCheckoutDraftRoutes(app, { verifyStoreAccess });
 
   // WhatsApp direct credentials & status routes
   app.get('/api/whatsapp/status', async (req: Request, res: Response) => {
@@ -1580,7 +1679,12 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/esewa/hydrate', async (req: Request, res: Response) => {
-    const body = req.body as { storeId?: unknown; sealedToken?: unknown };
+    const body = req.body as {
+      storeId?: unknown;
+      sealedToken?: unknown;
+      productCode?: unknown;
+      env?: unknown;
+    };
     const access = await verifyStoreAccess(req, body?.storeId, false);
     if (!access.ok) {
       res.status(access.status).json({ ok: false, error: access.error });
@@ -1591,10 +1695,45 @@ async function startServer(): Promise<void> {
       res.status(400).json({ ok: false, error: 'Missing sealed eSewa gateway config.' });
       return;
     }
-    const cfg = unsealConnectedEsewa(sealedToken);
+    let cfg = unsealConnectedEsewa(sealedToken);
+    let reSealedConnection: string | null = null;
     if (!cfg) {
-      res.status(400).json({
+      const reqProductCode =
+        typeof body?.productCode === 'string' ? body.productCode.trim() : '';
+      const reqEnv = body?.env === 'live' ? 'live' : 'sandbox';
+      if (reqEnv === 'sandbox' && reqProductCode === ESEWA_SANDBOX_PRODUCT_CODE) {
+        cfg = {
+          env: 'sandbox',
+          productCode: ESEWA_SANDBOX_PRODUCT_CODE,
+          secretKey: ESEWA_SANDBOX_SECRET_KEY,
+        };
+        reSealedConnection = sealConnectedEsewa(cfg) || null;
+      } else {
+        const storefrontDoc = await fetchPublicFirestoreDoc(
+          `stores/${encodeURIComponent(access.storeId)}/public/storefront`
+        ).catch(() => null);
+        const publicCode =
+          typeof storefrontDoc?.esewaProductCode === 'string'
+            ? storefrontDoc.esewaProductCode.trim()
+            : '';
+        if (
+          storefrontDoc?.esewaEnabled === true &&
+          storefrontDoc?.esewaEnv !== 'live' &&
+          (!publicCode || publicCode === ESEWA_SANDBOX_PRODUCT_CODE)
+        ) {
+          cfg = {
+            env: 'sandbox',
+            productCode: ESEWA_SANDBOX_PRODUCT_CODE,
+            secretKey: ESEWA_SANDBOX_SECRET_KEY,
+          };
+          reSealedConnection = sealConnectedEsewa(cfg) || null;
+        }
+      }
+    }
+    if (!cfg) {
+      res.json({
         ok: false,
+        configured: false,
         keyMismatch: true,
         error: 'Saved eSewa credentials could not be unlocked. Re-save your eSewa settings.',
       });
@@ -1606,6 +1745,7 @@ async function startServer(): Promise<void> {
       configured: true,
       env: cfg.env,
       productCode: cfg.productCode,
+      ...(reSealedConnection ? { sealedConnection: reSealedConnection } : {}),
     });
   });
 
@@ -1715,8 +1855,14 @@ async function startServer(): Promise<void> {
       0,
       Number(storefrontDoc.outsideValleyShippingFee ?? storefrontDoc.shippingFee ?? 0)
     );
-    const shippingFee =
-      deliveryZone === 'pickup' ? 0 : deliveryZone === 'outside_valley' ? outsideFee : insideFee;
+    const shippingCalc = computeEffectiveShippingFee({
+      deliveryZone: deliveryZone as 'inside_valley' | 'outside_valley' | 'pickup',
+      insideFee,
+      outsideFee,
+      subtotal: unitPrice * qty,
+      freeShippingThreshold: Number(storefrontDoc.freeShippingThreshold ?? 0),
+    });
+    const shippingFee = shippingCalc.effectiveFee;
     const amountCents = Math.round(unitPrice * qty * 100);
     const deliveryCents = Math.round(shippingFee * 100);
     const totalCents = amountCents + deliveryCents;
@@ -2248,8 +2394,9 @@ async function startServer(): Promise<void> {
     }
     const cfg = unsealConnectedKhalti(sealedToken);
     if (!cfg) {
-      res.status(400).json({
+      res.json({
         ok: false,
+        configured: false,
         keyMismatch: true,
         error: 'Saved Khalti credentials could not be unlocked. Re-save your Khalti settings.',
       });
@@ -2358,8 +2505,14 @@ async function startServer(): Promise<void> {
       0,
       Number(storefrontDoc.outsideValleyShippingFee ?? storefrontDoc.shippingFee ?? 0)
     );
-    const shippingFee =
-      deliveryZone === 'pickup' ? 0 : deliveryZone === 'outside_valley' ? outsideFee : insideFee;
+    const shippingCalc = computeEffectiveShippingFee({
+      deliveryZone: deliveryZone as 'inside_valley' | 'outside_valley' | 'pickup',
+      insideFee,
+      outsideFee,
+      subtotal: unitPrice * qty,
+      freeShippingThreshold: Number(storefrontDoc.freeShippingThreshold ?? 0),
+    });
+    const shippingFee = shippingCalc.effectiveFee;
     const totalCents = Math.round(unitPrice * qty * 100) + Math.round(shippingFee * 100);
     if (totalCents < 1000) {
       res.status(400).json({
@@ -3204,10 +3357,14 @@ async function startServer(): Promise<void> {
       });
       return;
     }
-    const recipientId = typeof body?.recipientId === 'string' ? body.recipientId : '';
-    const commentId = typeof body?.commentId === 'string' ? body.commentId : '';
-    const hasRecipient = /^[a-zA-Z0-9_:-]{3,160}$/.test(recipientId);
+    const recipientId = normalizeMetaRecipientId(
+      typeof body?.recipientId === 'string' ? body.recipientId : ''
+    );
+    const commentId = typeof body?.commentId === 'string' ? body.commentId.trim() : '';
+    const hasRecipient = /^[a-zA-Z0-9_.:-]{3,160}$/.test(recipientId);
     const hasComment = /^[a-zA-Z0-9_:-]{3,160}$/.test(commentId);
+    const canSendDirectDm =
+      isValidMetaRecipientId(recipientId) && !isSyntheticIgRecipientId(channel, recipientId);
     if ((!hasRecipient && !hasComment) || typeof body.text !== 'string' || !body.text.trim()) {
       res.status(400).json({ error: 'Invalid recipientId/commentId or message text.' });
       return;
@@ -3285,16 +3442,18 @@ async function startServer(): Promise<void> {
           : hasRecipient
             ? peekSenderCommentId(storeId, channel, recipientId)
             : undefined;
-        const syntheticIgRecipient = isSyntheticIgRecipientId(channel, recipientId);
+        const missingDmIdMsg =
+          channel === 'instagram'
+            ? 'No comment ID or Instagram messaging ID available for this commenter yet.'
+            : 'No comment ID or valid Facebook Messenger ID available for this contact yet.';
         const [dmRes, pubRes] = await Promise.all([
-          !targetCommentId && syntheticIgRecipient
+          !targetCommentId && !canSendDirectDm
             ? Promise.resolve({
                 ok: false,
                 statusCode: 400,
                 errorCode: undefined as number | undefined,
                 messageId: null as string | null,
-                error:
-                  'No comment ID or Instagram messaging ID available for this commenter yet.',
+                error: missingDmIdMsg,
               })
             : dispatchMetaGraphMessage({
                 pageToken,
@@ -3320,8 +3479,9 @@ async function startServer(): Promise<void> {
               }),
         ]);
         if (!dmRes.ok && !pubRes.ok) {
-          const commentAlreadyReplied = dmRes.errorCode === 10900;
-          if (commentAlreadyReplied && hasRecipient) {
+          const commentPrivateReplyBlocked =
+            dmRes.errorCode === 10900 || dmRes.errorCode === 10903;
+          if (commentPrivateReplyBlocked && hasRecipient) {
             clearSenderCommentId(storeId, channel, recipientId);
           }
           const combinedErr =
@@ -3330,13 +3490,14 @@ async function startServer(): Promise<void> {
           res.status(dmRes.statusCode).json({
             deliveredToMeta: false,
             errorCode: dmRes.errorCode,
-            commentAlreadyReplied,
+            commentAlreadyReplied: dmRes.errorCode === 10900,
             error: combinedErr,
           });
           return;
         }
         const dmCommentAlreadyReplied = dmRes.errorCode === 10900;
-        if ((dmRes.ok || dmCommentAlreadyReplied) && targetCommentId && hasRecipient) {
+        const dmCommentBlocked = dmRes.errorCode === 10900 || dmRes.errorCode === 10903;
+        if ((dmRes.ok || dmCommentBlocked) && targetCommentId && hasRecipient) {
           clearSenderCommentId(storeId, channel, recipientId);
         }
         const partialNotice =
@@ -3356,7 +3517,6 @@ async function startServer(): Promise<void> {
         return;
       }
       const pageId = resolveMetaPageId(storeId, sourcePageId, channel);
-      const syntheticIgRecipient = isSyntheticIgRecipientId(channel, recipientId);
       const resolvedPendingCommentId =
         !hasComment && hasRecipient
           ? peekSenderCommentId(storeId, channel, recipientId)
@@ -3365,11 +3525,13 @@ async function startServer(): Promise<void> {
       let usedCommentPrivateReply = Boolean(effectiveCommentId);
       let commentAlreadyReplied = false;
 
-      if (!effectiveCommentId && syntheticIgRecipient) {
+      if (!effectiveCommentId && !canSendDirectDm) {
         res.status(400).json({
           deliveredToMeta: false,
           error:
-            'Instagram did not share a direct-message ID for this commenter yet. Ask them to DM your account first, or reply publicly under their comment.',
+            channel === 'instagram'
+              ? 'Instagram did not share a direct-message ID for this commenter yet. Ask them to DM your account first, or reply publicly under their comment.'
+              : 'This Facebook contact does not have a valid Messenger ID yet. Ask them to message your Page first, or reply publicly under their comment.',
         });
         return;
       }
@@ -3383,11 +3545,15 @@ async function startServer(): Promise<void> {
         text: body.text,
         imageUrl: effectiveCommentId ? null : safeImageUrl,
       });
-      if (!result.ok && effectiveCommentId && result.errorCode === 10900) {
-        commentAlreadyReplied = true;
+      if (
+        !result.ok &&
+        effectiveCommentId &&
+        (result.errorCode === 10900 || result.errorCode === 10903)
+      ) {
+        commentAlreadyReplied = result.errorCode === 10900;
         if (hasRecipient) {
           clearSenderCommentId(storeId, channel, recipientId);
-          if (!syntheticIgRecipient) {
+          if (canSendDirectDm) {
             const dmFallback = await dispatchMetaGraphMessage({
               pageToken,
               channel,
@@ -4196,7 +4362,7 @@ async function startServer(): Promise<void> {
               const senderId = fromId || c.id;
               let senderName = fromName.slice(0, 90);
               if (!senderName && fromId) {
-                senderName = await lookupMetaSenderName(fromId, 'facebook', pageId);
+                senderName = await lookupMetaSenderName(fromId, 'facebook', pageId, c.id);
               }
               if (!senderName) {
                 senderName = `Facebook Shopper (${senderId.slice(-4)})`;
@@ -5839,7 +6005,7 @@ async function startServer(): Promise<void> {
           (val.from?.username ? `@${val.from.username}` : '');
         const senderName =
           senderNameFromPayload.trim().slice(0, 90) ||
-          (await lookupMetaSenderName(senderId, channel, entryEntityId));
+          (await lookupMetaSenderName(senderId, channel, entryEntityId, rawCommentId));
         if (rawCommentId) {
           rememberSenderCommentId(targetStoreId, channel, senderId, rawCommentId);
         }
@@ -5942,7 +6108,7 @@ async function startServer(): Promise<void> {
                 stats.notes.push(
                   `Auto-reply (${matchResult.primaryTopic}${skuSuffix}) sent to ${senderName}`
                 );
-                if (dmRes?.ok || dmRes?.errorCode === 10900) {
+                if (dmRes?.ok || dmRes?.errorCode === 10900 || dmRes?.errorCode === 10903) {
                   clearSenderCommentId(targetStoreId, channel, senderId);
                 }
                 if (dmRes?.ok && pubPromise && !pubRes?.ok) {
@@ -6399,7 +6565,30 @@ Draft the next reply from the Seller to ${body.customerName}, classify the custo
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
+      plugins: [
+        {
+          name: 'disable-hmr-ws-in-middleware',
+          enforce: 'post',
+          transform(code, id) {
+            if (!id.includes('vite/dist/client/client.mjs') && !id.includes('@vite/client')) {
+              return null;
+            }
+            const patched = code
+              .replace('transport.connect(createHMRHandler(handleMessage));', 'void 0;')
+              .replace('setupForwardConsoleHandler(transport, forwardConsole);', 'void 0;')
+              .replace(
+                'else throw new SendBeforeConnectError("send was called before connect");',
+                'else return;'
+              )
+              .replace(
+                'else throw new SendBeforeConnectError("invoke was called before connect");',
+                'else return;'
+              );
+            return patched === code ? null : { code: patched, map: null };
+          },
+        },
+      ],
       appType: 'spa',
     });
     app.use(vite.middlewares);

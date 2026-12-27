@@ -170,7 +170,7 @@ export async function fetchMetaConversationsMessages(params: {
       : [
           'id,updated_time,participants{id,name},messages.limit(10){id,message,from{id,name},created_time,attachments{mime_type,name},sticker}',
           'id,updated_time,participants{id,name},messages.limit(10){id,message,from{id,name},created_time}',
-          'id,updated_time,messages.limit(10){id,message,from,created_time}',
+          'id,updated_time,participants,messages.limit(10){id,message,from,created_time}',
         ];
 
   let convList: MetaConversationNode[] = [];

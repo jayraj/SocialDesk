@@ -54,6 +54,7 @@ export interface StoreProfile {
   currency: CurrencyCode;
   shippingFee: number;
   outsideValleyShippingFee?: number;
+  freeShippingThreshold?: number;
   codEnabled?: boolean;
   shippingPolicy: string;
   shopLocation?: string;
@@ -97,11 +98,20 @@ export interface StoreProfile {
   pathaoClientId?: string;
   pathaoStoreId?: string;
   pathaoUsername?: string;
+  ncmEnabled?: boolean;
+  ncmEnv?: 'sandbox' | 'live';
+  ncmBranchName?: string;
+  ncmBranchCode?: string;
+  upayaEnabled?: boolean;
+  upayaEnv?: 'sandbox' | 'live';
+  upayaConnectedLabel?: string;
   setupCompleted?: boolean;
   sampleSeeded: boolean;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
+
+export type CourierProviderId = 'pathao' | 'ncm' | 'upaya';
 
 export interface PathaoTrackingEvent {
   status: string;
@@ -340,6 +350,7 @@ export interface PublicStorefront {
   currency: CurrencyCode;
   shippingFee: number;
   outsideValleyShippingFee?: number;
+  freeShippingThreshold?: number;
   codEnabled?: boolean;
   shippingPolicy: string;
   shopLocation?: string;

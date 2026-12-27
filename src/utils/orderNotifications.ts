@@ -238,9 +238,17 @@ export async function notifyCustomerInChat(params: {
     }
 
     if (handle.startsWith('meta-fb:') || handle.startsWith('meta-ig:')) {
-      const recipientId = handle.split(':')[1] ?? '';
+      const recipientId = handle.replace(/^meta-(?:fb|ig):/i, '').trim();
       if (!recipientId) {
         return { savedInInbox: true, deliveredLive: false, channelName };
+      }
+      if (!params.conversation.pendingCommentId && !/^\d{5,32}$/.test(recipientId)) {
+        return {
+          savedInInbox: true,
+          deliveredLive: false,
+          channelName,
+          notice: 'No valid Meta messaging ID for this contact yet.',
+        };
       }
       const metaRes = await fetch('/api/channels/send-meta', {
         method: 'POST',

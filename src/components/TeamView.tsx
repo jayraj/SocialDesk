@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { UserPlus, Trash2, Mail, Copy, Check, RefreshCw } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { UserPlus, Trash2, Mail, Copy, Check, RefreshCw, MessageCircle } from 'lucide-react';
 import { auth } from '../firebase';
 import {
   inviteSalesperson,
@@ -8,6 +8,8 @@ import {
 } from '../services/storeService';
 import {
   AssignmentMode,
+  Conversation,
+  Order,
   SalespersonOption,
   StoreProfile,
   TeamInvite,
@@ -24,6 +26,8 @@ interface TeamViewProps {
   onInvitesChanged?: () => void;
   onOpenBillingTab?: () => void;
   teamRoster: SalespersonOption[];
+  conversations?: Conversation[];
+  orders?: Order[];
   onShowToast: (msg: string) => void;
 }
 
@@ -56,6 +60,16 @@ function buildMailtoHref(params: {
   )}&body=${encodeURIComponent(body)}`;
 }
 
+function buildWhatsAppInviteHref(params: {
+  recipientEmail: string;
+  recipientName: string;
+  storeName: string;
+  inviteUrl: string;
+}): string {
+  const text = `Hi ${params.recipientName || 'there'}, I've invited you to join ${params.storeName} on SocialDesk AI.\n\nOpen ${params.inviteUrl} and click "Sign in with Google" using ${params.recipientEmail} to access our shared Inbox and Orders.`;
+  return `https://wa.me/?text=${encodeURIComponent(text)}`;
+}
+
 export const TeamView: React.FC<TeamViewProps> = ({
   store,
   ownerUid,
@@ -64,6 +78,8 @@ export const TeamView: React.FC<TeamViewProps> = ({
   onInvitesChanged,
   onOpenBillingTab,
   teamRoster,
+  conversations = [],
+  orders = [],
   onShowToast,
 }) => {
   const [displayName, setDisplayName] = useState('');
@@ -105,6 +121,33 @@ export const TeamView: React.FC<TeamViewProps> = ({
       cancelled = true;
     };
   }, [store.id]);
+
+  const activityByUid = useMemo(() => {
+    const map = new Map<string, { activeChats: number; closedOrders: number }>();
+    const bump = (uid: string | undefined, key: 'activeChats' | 'closedOrders') => {
+      const clean = (uid || '').trim();
+      if (!clean) return;
+      const cur = map.get(clean) ?? { activeChats: 0, closedOrders: 0 };
+      cur[key] += 1;
+      map.set(clean, cur);
+    };
+    for (const c of conversations) {
+      if (c.status !== 'resolved' && c.assignedToUid) {
+        bump(c.assignedToUid, 'activeChats');
+      }
+    }
+    for (const o of orders) {
+      if (o.status === 'cancelled') continue;
+      const isClosed =
+        o.status === 'confirmed' ||
+        o.status === 'paid' ||
+        o.status === 'shipped' ||
+        o.paymentStatus === 'paid';
+      if (!isClosed) continue;
+      bump(o.confirmedByUid || o.assignedToUid || o.createdByUid, 'closedOrders');
+    }
+    return map;
+  }, [conversations, orders]);
 
   const assignmentMode: AssignmentMode = store.assignmentMode ?? 'manual';
   const fallbackAppUrl = typeof window !== 'undefined' ? window.location.origin : '';
@@ -286,11 +329,6 @@ export const TeamView: React.FC<TeamViewProps> = ({
     setSavingMode(true);
     try {
       await updateStoreSettings(store.id, {
-        storeName: store.storeName,
-        currency: store.currency,
-        shippingFee: store.shippingFee,
-        shippingPolicy: store.shippingPolicy,
-        aiTone: store.aiTone,
         assignmentMode: nextMode,
       });
       onShowToast(
@@ -364,7 +402,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
 
           {emailDeliveryMode === 'needs_smtp_user' && (
             <div className="p-2.5 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] text-[11px] text-[#92400E]">
-              Your <span className="font-mono font-semibold">BREVO_API_KEY</span> is a Brevo SMTP key (<span className="font-mono">xsmtpsib-...</span>). To send automatic invite emails, add <span className="font-mono font-semibold">BREVO_SMTP_USER</span> (your <span className="font-mono">@smtp-brevo.com</span> login from Brevo → SMTP &amp; API → SMTP) in Secrets, or replace it with a Brevo v3 API key (<span className="font-mono">xkeysib-...</span>).
+              Automatic email delivery is optional — share the WhatsApp invite or copy the link directly below.
             </div>
           )}
 
@@ -379,13 +417,27 @@ export const TeamView: React.FC<TeamViewProps> = ({
               <div className="font-medium">{inviteNotice.message}</div>
               <div className="flex flex-wrap items-center gap-2">
                 <a
+                  href={buildWhatsAppInviteHref({
+                    recipientEmail: inviteNotice.email,
+                    recipientName: inviteNotice.email.split('@')[0],
+                    storeName: store.storeName,
+                    inviteUrl: inviteNotice.inviteUrl,
+                  })}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[32px] px-3 py-1 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] text-[11px] font-semibold text-[#15803D] hover:bg-[#DCFCE7] whitespace-nowrap"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>Share on WhatsApp</span>
+                </a>
+                <a
                   href={buildMailtoHref({
                     recipientEmail: inviteNotice.email,
                     recipientName: inviteNotice.email.split('@')[0],
                     storeName: store.storeName,
                     inviteUrl: inviteNotice.inviteUrl,
                   })}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[32px] px-3 py-1 rounded-md border border-[#E2E8F0] bg-white text-[11px] font-semibold text-[#0F172A] hover:bg-[#F8FAFC]"
+                  className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[32px] px-3 py-1 rounded-md border border-[#E2E8F0] bg-white text-[11px] font-semibold text-[#0F172A] hover:bg-[#F8FAFC] whitespace-nowrap"
                 >
                   <Mail className="w-3 h-3" />
                   <span>Open Email App</span>
@@ -393,7 +445,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
                 <button
                   type="button"
                   onClick={() => handleCopyInvite(inviteNotice.email, inviteNotice.inviteUrl)}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[32px] px-3 py-1 rounded-md border border-[#E2E8F0] bg-white text-[11px] font-semibold text-[#0F172A] hover:bg-[#F8FAFC]"
+                  className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[32px] px-3 py-1 rounded-md border border-[#E2E8F0] bg-white text-[11px] font-semibold text-[#0F172A] hover:bg-[#F8FAFC] whitespace-nowrap"
                 >
                   {copiedEmail === inviteNotice.email ? (
                     <Check className="w-3 h-3 text-[#16A34A]" />
@@ -413,24 +465,27 @@ export const TeamView: React.FC<TeamViewProps> = ({
         <div className="md:hidden divide-y divide-[#E2E8F0]">
           {teamRoster
             .filter((member) => member.role === 'owner')
-            .map((owner) => (
-              <div key={owner.uid} className="p-4 flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="font-semibold text-sm text-[#0F172A] truncate">
-                    {owner.displayName}
+            .map((owner) => {
+              const stats = activityByUid.get(owner.uid) ?? { activeChats: 0, closedOrders: 0 };
+              return (
+                <div key={owner.uid} className="p-4 flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-sm text-[#0F172A] truncate">
+                      {owner.displayName}
+                    </div>
+                    <div className="text-[11px] font-mono text-[#64748B] truncate">
+                      {owner.email}
+                    </div>
+                    <div className="text-[11px] text-[#475569] mt-1 font-mono tabular-nums">
+                      Owner · {stats.activeChats} active chats · {stats.closedOrders} orders closed
+                    </div>
                   </div>
-                  <div className="text-[11px] font-mono text-[#64748B] truncate">
-                    {owner.email}
-                  </div>
-                  <div className="text-[11px] text-[#475569] mt-1">
-                    Owner (Admin) · Primary owner
-                  </div>
+                  <span className="text-[11px] font-semibold text-[#16A34A] shrink-0">
+                    Active
+                  </span>
                 </div>
-                <span className="text-[11px] font-semibold text-[#16A34A] shrink-0">
-                  Active
-                </span>
-              </div>
-            ))}
+              );
+            })}
 
           {invites.length === 0 ? (
             <div className="p-6 text-center text-xs text-[#64748B]">
@@ -439,6 +494,12 @@ export const TeamView: React.FC<TeamViewProps> = ({
           ) : (
             invites.map((inv) => {
               const shareUrl = inviteNotice?.inviteUrl || fallbackAppUrl;
+              const matchedRoster =
+                (inv.memberUid ? teamRoster.find((m) => m.uid === inv.memberUid) : undefined) ??
+                teamRoster.find((m) => m.email.toLowerCase() === inv.email.toLowerCase());
+              const stats = matchedRoster
+                ? activityByUid.get(matchedRoster.uid) ?? { activeChats: 0, closedOrders: 0 }
+                : null;
               return (
                 <div key={inv.id} className="p-4 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
@@ -449,8 +510,11 @@ export const TeamView: React.FC<TeamViewProps> = ({
                       <div className="text-[11px] font-mono text-[#64748B] truncate">
                         {inv.email}
                       </div>
-                      <div className="text-[11px] text-[#475569] mt-0.5">
-                        Salesperson · Chats &amp; Orders
+                      <div className="text-[11px] text-[#475569] mt-0.5 font-mono tabular-nums">
+                        Salesperson
+                        {stats
+                          ? ` · ${stats.activeChats} active chats · ${stats.closedOrders} orders closed`
+                          : ' · Chats & Orders'}
                       </div>
                     </div>
                     {inv.status === 'active' ? (
@@ -473,6 +537,20 @@ export const TeamView: React.FC<TeamViewProps> = ({
                   <div className="flex flex-wrap items-center gap-2 pt-0.5">
                     {inv.status === 'pending' && (
                       <>
+                        <a
+                          href={buildWhatsAppInviteHref({
+                            recipientEmail: inv.email,
+                            recipientName: inv.displayName,
+                            storeName: store.storeName,
+                            inviteUrl: shareUrl,
+                          })}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[44px] px-3.5 rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] text-xs font-semibold text-[#15803D] inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>WhatsApp</span>
+                        </a>
                         <button
                           type="button"
                           onClick={() => void handleResendInviteEmail(inv)}
@@ -534,7 +612,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
             <thead>
               <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold text-[#64748B]">
                 <th className="py-2.5 px-4">Team Member</th>
-                <th className="py-2.5 px-4">Role</th>
+                <th className="py-2.5 px-4">Role &amp; Activity</th>
                 <th className="py-2.5 px-4">Access Status</th>
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
@@ -542,23 +620,29 @@ export const TeamView: React.FC<TeamViewProps> = ({
             <tbody className="divide-y divide-[#F1F5F9] text-xs">
               {teamRoster
                 .filter((member) => member.role === 'owner')
-                .map((owner) => (
-                  <tr key={owner.uid}>
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-[#0F172A]">{owner.displayName}</div>
-                      <div className="text-[11px] font-mono text-[#64748B]">{owner.email}</div>
-                    </td>
-                    <td className="py-3 px-4 text-[#0F172A] font-medium whitespace-nowrap">
-                      Owner (Admin)
-                    </td>
-                    <td className="py-3 px-4 text-[#16A34A] font-semibold whitespace-nowrap">
-                      Active
-                    </td>
-                    <td className="py-3 px-4 text-right text-[#64748B] whitespace-nowrap">
-                      Primary owner
-                    </td>
-                  </tr>
-                ))}
+                .map((owner) => {
+                  const stats = activityByUid.get(owner.uid) ?? { activeChats: 0, closedOrders: 0 };
+                  return (
+                    <tr key={owner.uid}>
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-[#0F172A]">{owner.displayName}</div>
+                        <div className="text-[11px] font-mono text-[#64748B]">{owner.email}</div>
+                      </td>
+                      <td className="py-3 px-4 text-[#0F172A] whitespace-nowrap">
+                        <div className="font-medium">Owner (Admin)</div>
+                        <div className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                          {stats.activeChats} active chats · {stats.closedOrders} orders closed
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-[#16A34A] font-semibold whitespace-nowrap">
+                        Active
+                      </td>
+                      <td className="py-3 px-4 text-right text-[#64748B] whitespace-nowrap">
+                        Primary owner
+                      </td>
+                    </tr>
+                  );
+                })}
 
               {invites.length === 0 ? (
                 <tr>
@@ -569,6 +653,12 @@ export const TeamView: React.FC<TeamViewProps> = ({
               ) : (
                 invites.map((inv) => {
                   const shareUrl = inviteNotice?.inviteUrl || fallbackAppUrl;
+                  const matchedRoster =
+                    (inv.memberUid ? teamRoster.find((m) => m.uid === inv.memberUid) : undefined) ??
+                    teamRoster.find((m) => m.email.toLowerCase() === inv.email.toLowerCase());
+                  const stats = matchedRoster
+                    ? activityByUid.get(matchedRoster.uid) ?? { activeChats: 0, closedOrders: 0 }
+                    : null;
                   return (
                     <tr key={inv.id} className="hover:bg-[#F8FAFC]">
                       <td className="py-3 px-4">
@@ -576,7 +666,12 @@ export const TeamView: React.FC<TeamViewProps> = ({
                         <div className="text-[11px] font-mono text-[#64748B]">{inv.email}</div>
                       </td>
                       <td className="py-3 px-4 text-[#334155] whitespace-nowrap">
-                        Salesperson · Chats &amp; Orders
+                        <div>Salesperson · Chats &amp; Orders</div>
+                        {stats && (
+                          <div className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                            {stats.activeChats} active chats · {stats.closedOrders} orders closed
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         {inv.status === 'active' ? (
@@ -594,6 +689,21 @@ export const TeamView: React.FC<TeamViewProps> = ({
                         <div className="inline-flex items-center gap-1.5">
                           {inv.status === 'pending' && (
                             <>
+                              <a
+                                href={buildWhatsAppInviteHref({
+                                  recipientEmail: inv.email,
+                                  recipientName: inv.displayName,
+                                  storeName: store.storeName,
+                                  inviteUrl: shareUrl,
+                                })}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Share invite on WhatsApp"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D] hover:bg-[#DCFCE7] text-[11px] font-semibold"
+                              >
+                                <MessageCircle className="w-3 h-3" />
+                                <span>WhatsApp</span>
+                              </a>
                               <button
                                 type="button"
                                 onClick={() => void handleResendInviteEmail(inv)}

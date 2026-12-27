@@ -2,6 +2,24 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildCodRiskMap, getCodRiskForPhone, normalizeRiskPhone } from '../src/utils/codRisk.ts';
 import {
+  isCourierProviderId,
+  parsePathaoSmartPaste,
+  sanitizeCourierError,
+} from '../src/utils/courierSmartPaste.ts';
+import { COURIER_PRESETS, getCourierProviderIdByName } from '../src/config/couriers.ts';
+import { sealCourierTokenConfig, unsealCourierTokenConfig } from '../server/courierAdapters.ts';
+import { connectSelectedCouriers } from '../server/couriers/connectService.ts';
+import { isPlatformLiveReady } from '../server/couriers/platformCredentials.ts';
+import { listCourierCapabilities } from '../server/couriers/registry.ts';
+import {
+  bindStorePathao,
+  getPathaoAccessToken,
+  getStorePathao,
+  sealConnectedPathao,
+  unbindStorePathao,
+  unsealConnectedPathao,
+} from '../server/pathaoCourier.ts';
+import {
   buildEffectiveQrPayload,
   buildProductCheckoutUrl,
   buildShopStorefrontUrl,
@@ -36,8 +54,10 @@ import {
 import {
   buildOrdersReportCsv,
   computeChannelPerformance,
+  computeConversionFunnel,
   computeLiveInboxQueueMetrics,
   computeRepeatBuyerMetrics,
+  computeRepPerformance,
 } from '../src/utils/dashboardMetrics.ts';
 import {
   buildInstagramCommentIdentity,
@@ -54,8 +74,44 @@ import {
 import {
   clampMetaMessageText,
   isSyntheticIgRecipientId,
+  isValidMetaRecipientId,
+  normalizeMetaRecipientId,
   translateMetaGraphError,
 } from '../server/metaConfig.ts';
+import {
+  consumeOAuthState,
+  createOAuthState,
+  pollOrConsumeOAuthExchange,
+  savePendingOAuthCallback,
+} from '../server/metaOAuth.ts';
+import {
+  CODE39_PATTERNS,
+  buildCode39SvgMarkup,
+  encodeCode39Bars,
+  sanitizeCode39Value,
+} from '../src/utils/shippingLabel.ts';
+import {
+  buildIncomingMessagePushPayload,
+  buildNewOrderPushPayload,
+  normalizePushSubscriptionInput,
+  removePushSubscription,
+  sanitizePushUrl,
+  upsertPushSubscription,
+} from '../server/pushNotifications.ts';
+import type { WebPushSubscriptionRecord } from '../server/pushNotifications.ts';
+import { parseNotificationTarget, urlBase64ToUint8Array } from '../src/utils/pushHelpers.ts';
+import {
+  computeEffectiveShippingFee,
+  computeFreeShippingNudge,
+  normalizeFreeShippingThreshold,
+} from '../src/utils/shippingThreshold.ts';
+import {
+  isValidDraftId,
+  listAbandonedDraftsFromMap,
+  removeAbandonedDraftInMap,
+  upsertAbandonedDraftInMap,
+} from '../server/abandonedCheckouts.ts';
+import type { AbandonedCheckoutDraft } from '../server/abandonedCheckouts.ts';
 import type { Conversation, Customer, Order } from '../src/types/socialdesk.ts';
 
 function makeCustomer(overrides: Partial<Customer>): Customer {
@@ -794,6 +850,24 @@ test('Instagram reply helpers enforce 1000-char limit, detect synthetic ig_ IDs,
   assert.equal(isSyntheticIgRecipientId('instagram', '17841401234567'), false);
   assert.equal(isSyntheticIgRecipientId('facebook', 'ig_sita.k'), false);
 
+  assert.equal(normalizeMetaRecipientId(' meta-fb:100200300400 '), '100200300400');
+  assert.equal(normalizeMetaRecipientId('meta-ig:17841401234567'), '17841401234567');
+  assert.equal(isValidMetaRecipientId('100200300400'), true);
+  assert.equal(isValidMetaRecipientId('meta-fb:100200300400'), true);
+  assert.equal(isValidMetaRecipientId('123456_789012'), false);
+  assert.equal(isValidMetaRecipientId('fb_user_1'), false);
+  assert.equal(isValidMetaRecipientId('ig_sita.k'), false);
+  assert.equal(isValidMetaRecipientId('bimal.khadka'), false);
+  assert.equal(isValidMetaRecipientId(''), false);
+
+  const invalidRecipient = translateMetaGraphError({
+    code: 100,
+    message: '(#100) Param recipient[id] must be a valid ID string (e.g., "123")',
+    isCommentReply: false,
+  });
+  assert.equal(invalidRecipient.category, 'invalid_request');
+  assert.match(invalidRecipient.userMessage, /numeric Meta messaging ID/i);
+
   const ineligible = translateMetaGraphError({
     code: 100,
     error_subcode: 2534025,
@@ -852,7 +926,834 @@ test('commentAutoReply keeps auto-reply within 980 chars and preserves checkout 
   assert.match(res.replyText, /https:\/\/shop\.example\/buy\/store-99\/prod-long/);
 });
 
+test('parsePathaoSmartPaste extracts credentials from multi-line, env, and JSON snippets', () => {
+  const labeled = parsePathaoSmartPaste(`
+    Client ID: 12345-abc
+    Client Secret: secret_value_99
+    Account Email: owner@shop.com
+    Password: my-strong-password
+    Store ID: 77
+  `);
+  assert.equal(labeled.clientId, '12345-abc');
+  assert.equal(labeled.clientSecret, 'secret_value_99');
+  assert.equal(labeled.username, 'owner@shop.com');
+  assert.equal(labeled.password, 'my-strong-password');
+  assert.equal(labeled.pathaoStoreId, '77');
+  assert.equal(labeled.detectedCount, 5);
 
+  const envBlock = parsePathaoSmartPaste(
+    'PATHAO_CLIENT_ID="cid-88"\nPATHAO_CLIENT_SECRET="sec-88"\nEMAIL=seller@example.com'
+  );
+  assert.equal(envBlock.clientId, 'cid-88');
+  assert.equal(envBlock.clientSecret, 'sec-88');
+  assert.equal(envBlock.username, 'seller@example.com');
+  assert.equal(envBlock.detectedCount, 3);
 
+  const jsonBlock = parsePathaoSmartPaste(
+    JSON.stringify({
+      client_id: 'j-cid',
+      client_secret: 'j-sec',
+      username: 'json@shop.com',
+      password: 'pw',
+    })
+  );
+  assert.equal(jsonBlock.clientId, 'j-cid');
+  assert.equal(jsonBlock.clientSecret, 'j-sec');
+  assert.equal(jsonBlock.username, 'json@shop.com');
+  assert.equal(jsonBlock.password, 'pw');
+  assert.equal(jsonBlock.detectedCount, 4);
 
+  assert.equal(parsePathaoSmartPaste('random text with no keys').detectedCount, 0);
+});
 
+test('sanitizeCourierError redacts raw tokens and validates provider helpers', () => {
+  const redacted = sanitizeCourierError(
+    'Auth failed for Token abcdef1234567890abcdef1234567890',
+    'Fallback'
+  );
+  assert.ok(!redacted.includes('abcdef1234567890abcdef1234567890'));
+  assert.match(redacted, /\[redacted\]/);
+
+  assert.equal(isCourierProviderId('pathao'), true);
+  assert.equal(isCourierProviderId('ncm'), true);
+  assert.equal(isCourierProviderId('upaya'), true);
+  assert.equal(isCourierProviderId('fedex'), false);
+
+  assert.equal(getCourierProviderIdByName('Pathao Parcel'), 'pathao');
+  assert.equal(getCourierProviderIdByName('Nepal Can Move (NCM)'), 'ncm');
+  assert.equal(getCourierProviderIdByName('Upaya'), 'upaya');
+  assert.equal(getCourierProviderIdByName('Self Delivery'), null);
+
+  const apiCouriers = COURIER_PRESETS.filter((c) => c.integrationMode === 'api').map((c) => c.id);
+  assert.deepEqual(apiCouriers, ['pathao', 'ncm', 'upaya']);
+});
+
+test('sealCourierTokenConfig round-trips NCM/Upaya tokens and rejects cross-provider prefixes', () => {
+  const prevKey = process.env.META_TOKEN_ENCRYPTION_KEY;
+  process.env.META_TOKEN_ENCRYPTION_KEY = 'unit-test-encryption-key-for-couriers-32b';
+  try {
+    const sealedNcm = sealCourierTokenConfig('ncm', {
+      env: 'live',
+      connectionMode: 'byo_merchant',
+      apiToken: 'ncm-secret-token-xyz',
+      locationId: 'TINKUNE',
+      locationName: 'Tinkune Hub',
+      accountLabel: 'NCM (••••-xyz)',
+    });
+    assert.ok(sealedNcm.startsWith('ncm:v1:'));
+    assert.ok(!sealedNcm.includes('ncm-secret-token-xyz'));
+
+    const unsealedNcm = unsealCourierTokenConfig('ncm', sealedNcm);
+    assert.ok(unsealedNcm);
+    assert.equal(unsealedNcm.apiToken, 'ncm-secret-token-xyz');
+    assert.equal(unsealedNcm.locationId, 'TINKUNE');
+
+    // Cross-provider prefix rejection
+    assert.equal(unsealCourierTokenConfig('upaya', sealedNcm), null);
+    assert.equal(unsealCourierTokenConfig('ncm', 'pth:v1:bad:bad:bad'), null);
+
+    const sealedUpaya = sealCourierTokenConfig('upaya', {
+      env: 'sandbox',
+      connectionMode: 'byo_merchant',
+      apiToken: 'upaya-test-key-1234',
+      locationId: 'KTM-HUB',
+      locationName: 'Kathmandu Hub',
+      accountLabel: 'Upaya Sandbox',
+    });
+    assert.ok(sealedUpaya.startsWith('upy:v1:'));
+    assert.equal(unsealCourierTokenConfig('upaya', sealedUpaya)?.apiToken, 'upaya-test-key-1234');
+    assert.equal(unsealCourierTokenConfig('ncm', sealedUpaya), null);
+  } finally {
+    if (prevKey === undefined) delete process.env.META_TOKEN_ENCRYPTION_KEY;
+    else process.env.META_TOKEN_ENCRYPTION_KEY = prevKey;
+  }
+});
+
+test('modular courier registry reports capabilities and env-gated live readiness', () => {
+  const keys = [
+    'PATHAO_MASTER_CLIENT_ID',
+    'PATHAO_MASTER_CLIENT_SECRET',
+    'PATHAO_MASTER_USERNAME',
+    'PATHAO_MASTER_PASSWORD',
+    'NCM_MASTER_API_TOKEN',
+    'UPAYA_MASTER_API_KEY',
+  ] as const;
+  const saved = new Map<string, string | undefined>(keys.map((k) => [k, process.env[k]]));
+
+  try {
+    for (const k of keys) delete process.env[k];
+
+    const caps = listCourierCapabilities();
+    assert.deepEqual(
+      caps.map((c) => c.provider),
+      ['pathao', 'ncm', 'upaya']
+    );
+    assert.ok(caps.every((c) => c.supportsOneClick));
+    assert.ok(caps.every((c) => c.platformLiveReady === false));
+    assert.equal(isPlatformLiveReady('pathao'), false);
+
+    process.env.PATHAO_MASTER_CLIENT_ID = 'cid';
+    process.env.PATHAO_MASTER_CLIENT_SECRET = 'sec';
+    process.env.PATHAO_MASTER_USERNAME = 'ops@example.com';
+    assert.equal(isPlatformLiveReady('pathao'), false);
+
+    process.env.PATHAO_MASTER_PASSWORD = 'pw';
+    assert.equal(isPlatformLiveReady('pathao'), true);
+    assert.equal(
+      listCourierCapabilities().find((c) => c.provider === 'pathao')?.platformLiveReady,
+      true
+    );
+  } finally {
+    for (const k of keys) {
+      const prev = saved.get(k);
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    }
+  }
+});
+
+test('connectSelectedCouriers connects multiple providers in sandbox mode and deduplicates IDs', async () => {
+  const prevKey = process.env.META_TOKEN_ENCRYPTION_KEY;
+  process.env.META_TOKEN_ENCRYPTION_KEY = 'unit-test-encryption-key-for-couriers-32b';
+  try {
+    const response = await connectSelectedCouriers({
+      storeId: 'store-batch-1',
+      providers: ['pathao', 'ncm', 'pathao', 'upaya'],
+      preferLiveIfAvailable: false,
+      shopProfile: { shopName: 'Himalaya Studio', shopAddress: 'Thamel, Kathmandu' },
+    });
+
+    assert.equal(response.ok, true);
+    assert.equal(response.connectedCount, 3);
+    assert.equal(response.failedCount, 0);
+    assert.deepEqual(
+      response.results.map((r) => r.provider),
+      ['pathao', 'ncm', 'upaya']
+    );
+
+    const [pathao, ncm, upaya] = response.results;
+    assert.equal(pathao.ok, true);
+    assert.equal(pathao.env, 'sandbox');
+    assert.ok(pathao.sealedToken.startsWith('pth:v1:'));
+
+    assert.equal(ncm.ok, true);
+    assert.equal(ncm.env, 'sandbox');
+    assert.ok(ncm.sealedToken.startsWith('ncm:v1:'));
+
+    assert.equal(upaya.ok, true);
+    assert.equal(upaya.env, 'sandbox');
+    assert.ok(upaya.sealedToken.startsWith('upy:v1:'));
+  } finally {
+    if (prevKey === undefined) delete process.env.META_TOKEN_ENCRYPTION_KEY;
+    else process.env.META_TOKEN_ENCRYPTION_KEY = prevKey;
+  }
+});
+
+test('Pathao V2 supports API Key + Refresh Token smart paste, sealing, and refresh_token renewal', async () => {
+  const pasted = parsePathaoSmartPaste(`
+    API Key: pth-live-access-token-123
+    Refresh Token: pth-live-refresh-token-456
+    Store ID: 42
+  `);
+  assert.equal(pasted.apiKey, 'pth-live-access-token-123');
+  assert.equal(pasted.refreshToken, 'pth-live-refresh-token-456');
+  assert.equal(pasted.pathaoStoreId, '42');
+  assert.equal(pasted.detectedCount, 3);
+
+  const pastedJson = parsePathaoSmartPaste(
+    JSON.stringify({ access_token: 'tok_a', refresh_token: 'tok_r' })
+  );
+  assert.equal(pastedJson.apiKey, 'tok_a');
+  assert.equal(pastedJson.refreshToken, 'tok_r');
+
+  const prevKey = process.env.META_TOKEN_ENCRYPTION_KEY;
+  const origFetch = globalThis.fetch;
+  process.env.META_TOKEN_ENCRYPTION_KEY = 'unit-test-encryption-key-for-couriers-32b';
+  const storeId = 'store-pathao-v2-test';
+
+  try {
+    const sealed = sealConnectedPathao({
+      env: 'live',
+      authMode: 'token',
+      clientId: '',
+      clientSecret: '',
+      username: '',
+      accessToken: 'raw-api-key-secret',
+      refreshToken: 'raw-refresh-secret',
+      pathaoStoreId: '42',
+    });
+    assert.ok(sealed.startsWith('pth:v1:'));
+    assert.ok(!sealed.includes('raw-api-key-secret'));
+    assert.ok(!sealed.includes('raw-refresh-secret'));
+
+    const unsealed = unsealConnectedPathao(sealed);
+    assert.ok(unsealed);
+    assert.equal(unsealed.authMode, 'token');
+    assert.equal(unsealed.accessToken, 'raw-api-key-secret');
+    assert.equal(unsealed.refreshToken, 'raw-refresh-secret');
+    assert.equal(unsealed.pathaoStoreId, '42');
+
+    // Verify automatic refresh_token rotation against Pathao Sandbox host when clientId + clientSecret are supplied
+    const capture: { url: string; body: Record<string, unknown> | null } = { url: '', body: null };
+    globalThis.fetch = (async (url, init) => {
+      capture.url = String(url);
+      capture.body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          access_token: 'rotated-access-token',
+          refresh_token: 'rotated-refresh-token',
+          expires_in: 432000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    bindStorePathao(storeId, {
+      env: 'sandbox',
+      authMode: 'token',
+      clientId: 'cid-1',
+      clientSecret: 'csec-1',
+      username: '',
+      accessToken: 'old-access-token',
+      refreshToken: 'old-refresh-token',
+      pathaoStoreId: '42',
+    });
+
+    const initial = await getPathaoAccessToken(storeId);
+    assert.equal(initial.token, 'old-access-token');
+
+    const refreshed = await getPathaoAccessToken(storeId, { forceRefresh: true });
+    assert.equal(refreshed.token, 'rotated-access-token');
+    assert.equal(refreshed.refreshed, true);
+    assert.equal(capture.url, 'https://courier-api-sandbox.pathao.com/aladdin/api/v1/issue-token');
+    assert.equal(capture.body?.grant_type, 'refresh_token');
+    assert.equal(capture.body?.refresh_token, 'old-refresh-token');
+    assert.equal(capture.body?.client_id, 'cid-1');
+    assert.equal(getStorePathao(storeId)?.refreshToken, 'rotated-refresh-token');
+  } finally {
+    unbindStorePathao(storeId);
+    globalThis.fetch = origFetch;
+    if (prevKey === undefined) delete process.env.META_TOKEN_ENCRYPTION_KEY;
+    else process.env.META_TOKEN_ENCRYPTION_KEY = prevKey;
+  }
+});
+
+test('shippingLabel Code 39 patterns are standards-compliant and encode waybill IDs cleanly', () => {
+  const entries = Object.entries(CODE39_PATTERNS);
+  assert.equal(entries.length, 44);
+  const seen = new Set<string>();
+  for (const [char, pattern] of entries) {
+    assert.equal(pattern.length, 9, `Pattern for ${char} must be 9 elements`);
+    const wideCount = pattern.split('').filter((c) => c === 'w').length;
+    const narrowCount = pattern.split('').filter((c) => c === 'n').length;
+    assert.equal(wideCount, 3, `Pattern for ${char} must have 3 wide elements`);
+    assert.equal(narrowCount, 6, `Pattern for ${char} must have 6 narrow elements`);
+    assert.equal(seen.has(pattern), false, `Duplicate pattern for ${char}`);
+    seen.add(pattern);
+  }
+
+  assert.equal(sanitizeCode39Value('pth-sbx-1234*'), 'PTH-SBX-1234');
+  const encoded = encodeCode39Bars('PTH-SBX-1234');
+  assert.ok(encoded);
+  assert.equal(encoded.value, 'PTH-SBX-1234');
+  // 12 chars + 2 start/stop chars = 14 symbols * 5 bars each = 70 bars
+  assert.equal(encoded.bars.length, 70);
+  const svg = buildCode39SvgMarkup('PTH-SBX-1234', 44);
+  assert.match(svg, /^<svg /);
+  assert.match(svg, /<rect /);
+  assert.equal(encodeCode39Bars('***'), null);
+});
+
+test('translateMetaGraphError translates Facebook 10903/1893049 private reply restriction', () => {
+  const translated = translateMetaGraphError({
+    code: 10903,
+    error_subcode: 1893049,
+    message: 'This user cant reply to this activity',
+    isCommentReply: true,
+  });
+  assert.equal(translated.code, 10903);
+  assert.equal(translated.subcode, 1893049);
+  assert.equal(translated.category, 'window_closed');
+  assert.match(translated.userMessage, /Private Reply DM/i);
+  assert.match(translated.actionHint, /Reply publicly under the comment/i);
+});
+
+test('OAuth callback marks inProgress after consumeOAuthState so polling receives pending instead of invalid', () => {
+  const { state, nonce, exchangeSecret } = createOAuthState('uid-1', 'store-1', 'meta');
+  const consumed = consumeOAuthState(state, nonce);
+  assert.equal(consumed.valid, true);
+  assert.ok(consumed.exchangeSecretHash);
+
+  savePendingOAuthCallback(state, {
+    uid: 'uid-1',
+    storeId: 'store-1',
+    flow: 'meta',
+    exchangeSecretHash: consumed.exchangeSecretHash,
+    inProgress: true,
+  });
+
+  // Wrong secret must be rejected
+  assert.equal(
+    pollOrConsumeOAuthExchange(state, 'uid-1', 'store-1', 'wrong-secret').status,
+    'invalid'
+  );
+
+  // Correct secret while callback exchange is still running gets pending (not 400 invalid)
+  assert.deepEqual(pollOrConsumeOAuthExchange(state, 'uid-1', 'store-1', exchangeSecret), {
+    status: 'pending',
+    flow: 'meta',
+  });
+
+  // Once completed, next poll gets already_completed cleanly
+  savePendingOAuthCallback(state, {
+    uid: 'uid-1',
+    storeId: 'store-1',
+    flow: 'meta',
+    exchangeSecretHash: consumed.exchangeSecretHash,
+    inProgress: false,
+    completed: true,
+  });
+  assert.deepEqual(pollOrConsumeOAuthExchange(state, 'uid-1', 'store-1', exchangeSecret), {
+    status: 'already_completed',
+    flow: 'meta',
+  });
+});
+
+test('computeConversionFunnel calculates inquiry->order->confirmed->shipped rates and clamps at 100%', () => {
+  const convs: Conversation[] = [
+    {
+      id: 'c1',
+      ownerId: 's1',
+      customerId: 'cu1',
+      customerName: 'A',
+      customerHandle: '@a',
+      channel: 'instagram',
+      status: 'needs_reply',
+      intent: 'price_inquiry',
+      lastMessage: 'pp',
+      unread: true,
+    },
+    {
+      id: 'c2',
+      ownerId: 's1',
+      customerId: 'cu2',
+      customerName: 'B',
+      customerHandle: '@b',
+      channel: 'facebook',
+      status: 'resolved',
+      intent: 'order_intent',
+      lastMessage: 'done',
+      unread: false,
+    },
+    {
+      id: 'c3',
+      ownerId: 's1',
+      customerId: 'cu3',
+      customerName: 'C',
+      customerHandle: '@c',
+      channel: 'whatsapp',
+      status: 'order_pending',
+      intent: 'order_intent',
+      lastMessage: 'qr?',
+      unread: false,
+    },
+    {
+      id: 'c4',
+      ownerId: 's1',
+      customerId: 'cu4',
+      customerName: 'D',
+      customerHandle: '@d',
+      channel: 'instagram',
+      status: 'needs_reply',
+      intent: 'general',
+      lastMessage: 'hi',
+      unread: true,
+    },
+  ];
+  const created = [
+    makeOrder({ id: 'o1', status: 'shipped', total: 1000 }),
+    makeOrder({ id: 'o2', status: 'confirmed', total: 2000 }),
+  ];
+  const confirmed = [created[0], created[1]];
+  const shipped = [created[0]];
+
+  const funnel = computeConversionFunnel({
+    conversationsInRange: convs,
+    createdInRange: created,
+    confirmedInRange: confirmed,
+    shippedInRange: shipped,
+  });
+  assert.deepEqual(funnel, {
+    inquiries: 4,
+    ordersCreated: 2,
+    confirmedOrders: 2,
+    shippedOrders: 1,
+    inquiryToOrderRate: 50,
+    orderToConfirmRate: 100,
+    confirmToShipRate: 50,
+  });
+
+  // Clamp at 100% when direct web orders exceed chats, and handle all zeros cleanly
+  const clamped = computeConversionFunnel({
+    conversationsInRange: [convs[0]],
+    createdInRange: created,
+    confirmedInRange: created,
+    shippedInRange: created,
+  });
+  assert.equal(clamped.inquiryToOrderRate, 100);
+
+  const empty = computeConversionFunnel({
+    conversationsInRange: [],
+    createdInRange: [],
+    confirmedInRange: [],
+    shippedInRange: [],
+  });
+  assert.deepEqual(empty, {
+    inquiries: 0,
+    ordersCreated: 0,
+    confirmedOrders: 0,
+    shippedOrders: 0,
+    inquiryToOrderRate: 0,
+    orderToConfirmRate: 0,
+    confirmToShipRate: 0,
+  });
+});
+
+test('computeRepPerformance aggregates active chats, revenue, cancel rates, and sorts leaderboard', () => {
+  const roster = [
+    { uid: 'rep-a', displayName: 'Anita Gurung', email: 'anita@shop.com', role: 'sales_rep' as const },
+    { uid: 'rep-b', displayName: 'Bikash KC', email: 'bikash@shop.com', role: 'sales_rep' as const },
+    { uid: 'owner-1', displayName: 'Sita Owner', email: 'owner@shop.com', role: 'owner' as const },
+  ];
+
+  const allConversations: Conversation[] = [
+    {
+      id: 'c1',
+      ownerId: 's1',
+      customerId: 'cu1',
+      customerName: 'A',
+      customerHandle: '@a',
+      channel: 'instagram',
+      status: 'needs_reply',
+      intent: 'price_inquiry',
+      lastMessage: 'pp',
+      unread: true,
+      assignedToUid: 'rep-a',
+    },
+    {
+      id: 'c2',
+      ownerId: 's1',
+      customerId: 'cu2',
+      customerName: 'B',
+      customerHandle: '@b',
+      channel: 'facebook',
+      status: 'resolved',
+      intent: 'order_intent',
+      lastMessage: 'thanks',
+      unread: false,
+      assignedToUid: 'rep-a',
+    },
+    {
+      id: 'c3',
+      ownerId: 's1',
+      customerId: 'cu3',
+      customerName: 'C',
+      customerHandle: '@c',
+      channel: 'whatsapp',
+      status: 'order_pending',
+      intent: 'order_intent',
+      lastMessage: 'qr',
+      unread: true,
+      assignedToUid: 'rep-b',
+    },
+    {
+      id: 'c4',
+      ownerId: 's1',
+      customerId: 'cu4',
+      customerName: 'D',
+      customerHandle: '@d',
+      channel: 'instagram',
+      status: 'needs_reply',
+      intent: 'general',
+      lastMessage: 'hi',
+      unread: false,
+      assignedToUid: 'rep-b',
+    },
+  ];
+
+  const ordersInRange: Order[] = [
+    makeOrder({ id: 'o1', status: 'confirmed', total: 2500, confirmedByUid: 'rep-b' }),
+    makeOrder({ id: 'o2', status: 'shipped', total: 1500, assignedToUid: 'rep-b' }),
+    makeOrder({ id: 'o3', status: 'cancelled', total: 1000, assignedToUid: 'rep-b' }),
+    makeOrder({ id: 'o4', status: 'paid', paymentStatus: 'paid', total: 1800, createdByUid: 'rep-a' }),
+    makeOrder({ id: 'o5', status: 'pending', paymentStatus: 'unpaid', total: 900, createdByUid: 'rep-a' }),
+  ];
+
+  const rows = computeRepPerformance({
+    ordersInRange,
+    allConversations,
+    teamRoster: roster,
+    isOrderConfirmedOrPaid: (o) =>
+      o.status === 'confirmed' ||
+      o.status === 'paid' ||
+      o.status === 'shipped' ||
+      o.paymentStatus === 'paid',
+  });
+
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].uid, 'rep-b');
+  assert.deepEqual(rows[0], {
+    uid: 'rep-b',
+    name: 'Bikash KC',
+    role: 'sales_rep',
+    activeChats: 2,
+    closedOrders: 2,
+    cancelledOrders: 1,
+    revenue: 4000,
+    cancelRate: 33,
+  });
+
+  assert.equal(rows[1].uid, 'rep-a');
+  assert.deepEqual(rows[1], {
+    uid: 'rep-a',
+    name: 'Anita Gurung',
+    role: 'sales_rep',
+    activeChats: 1, // resolved chat c2 excluded
+    closedOrders: 1, // pending unpaid o5 excluded
+    cancelledOrders: 0,
+    revenue: 1800,
+    cancelRate: 0,
+  });
+
+  assert.equal(rows[2].uid, 'owner-1');
+  assert.equal(rows[2].revenue, 0);
+});
+
+test('Web Push subscription validation, store isolation, and payload formatting', () => {
+  assert.equal(sanitizePushUrl('/?tab=inbox&conv=c1'), '/?tab=inbox&conv=c1');
+  assert.equal(sanitizePushUrl('https://evil.example/phish'), '/');
+  assert.equal(sanitizePushUrl('//evil.example/phish'), '/');
+
+  assert.equal(normalizePushSubscriptionInput(null), null);
+  assert.equal(
+    normalizePushSubscriptionInput({
+      endpoint: 'http://insecure.example/push',
+      keys: { p256dh: 'abc', auth: 'def' },
+    }),
+    null
+  );
+  const validSub = normalizePushSubscriptionInput({
+    endpoint: 'https://fcm.googleapis.com/fcm/send/token-123',
+    keys: { p256dh: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQ', auth: 'tBHItJI5svbpez7KI4CCXg' },
+  });
+  assert.ok(validSub);
+  assert.equal(validSub.endpoint, 'https://fcm.googleapis.com/fcm/send/token-123');
+
+  const storeMap = new Map<string, Map<string, WebPushSubscriptionRecord>>();
+  upsertPushSubscription(storeMap, {
+    storeId: 'store-1',
+    uid: 'rep-1',
+    subscription: validSub,
+  });
+  assert.equal(storeMap.get('store-1')?.size, 1);
+
+  // Mismatched uid must not remove another rep's device subscription
+  assert.equal(
+    removePushSubscription(storeMap, {
+      storeId: 'store-1',
+      uid: 'rep-other',
+      endpoint: validSub.endpoint,
+    }),
+    0
+  );
+  assert.equal(storeMap.get('store-1')?.size, 1);
+
+  assert.equal(
+    removePushSubscription(storeMap, {
+      storeId: 'store-1',
+      uid: 'rep-1',
+      endpoint: validSub.endpoint,
+    }),
+    1
+  );
+  assert.equal(storeMap.has('store-1'), false);
+
+  const msgPayload = buildIncomingMessagePushPayload({
+    channel: 'instagram',
+    sourceType: 'comment',
+    senderName: '@sita_k',
+    text: 'Price for pink kurta?',
+    conversationId: 'conv_77',
+  });
+  assert.equal(msgPayload.title, 'Instagram comment · @sita_k');
+  assert.equal(msgPayload.body, 'Price for pink kurta?');
+  assert.equal(msgPayload.url, '/?tab=inbox&conv=conv_77');
+
+  const orderPayload = buildNewOrderPushPayload({
+    customerName: 'Ramesh Thapa',
+    productName: 'Leather Jacket',
+    submissionCode: 'WEB-4091',
+    paymentMethod: 'esewa',
+    qty: 2,
+  });
+  assert.equal(orderPayload.title, 'New Checkout Order (WEB-4091)');
+  assert.equal(orderPayload.body, 'Ramesh Thapa ordered 2 × Leather Jacket · eSewa paid');
+  assert.equal(orderPayload.url, '/?tab=orders');
+});
+
+test('PWA notification deep-link parser and VAPID base64 decoder work safely', () => {
+  const bytes = urlBase64ToUint8Array('AQID');
+  assert.deepEqual(Array.from(bytes), [1, 2, 3]);
+
+  assert.deepEqual(parseNotificationTarget('/?tab=inbox&conv=conv_99'), {
+    tab: 'inbox',
+    conversationId: 'conv_99',
+  });
+  assert.deepEqual(parseNotificationTarget('/?tab=orders'), {
+    tab: 'orders',
+    conversationId: undefined,
+  });
+  assert.equal(parseNotificationTarget('https://attacker.example/?tab=orders'), null);
+  assert.equal(parseNotificationTarget('/?tab=invalid_tab'), null);
+});
+
+test('shippingThreshold calculates free delivery threshold, pickup bypass, and one-tap nudge', () => {
+  assert.equal(normalizeFreeShippingThreshold(-50), 0);
+  assert.equal(normalizeFreeShippingThreshold('abc'), 0);
+  assert.equal(normalizeFreeShippingThreshold(2_500_000), 1_000_000);
+  assert.equal(normalizeFreeShippingThreshold(2000), 2000);
+
+  // Disabled threshold (0)
+  const disabled = computeEffectiveShippingFee({
+    deliveryZone: 'inside_valley',
+    insideFee: 100,
+    outsideFee: 200,
+    subtotal: 5000,
+    freeShippingThreshold: 0,
+  });
+  assert.equal(disabled.effectiveFee, 100);
+  assert.equal(disabled.freeByThreshold, false);
+
+  // Below threshold
+  const below = computeEffectiveShippingFee({
+    deliveryZone: 'inside_valley',
+    insideFee: 100,
+    outsideFee: 200,
+    subtotal: 1200,
+    freeShippingThreshold: 2000,
+  });
+  assert.equal(below.effectiveFee, 100);
+  assert.equal(below.freeByThreshold, false);
+  assert.equal(below.remainingForFree, 800);
+  assert.equal(below.progressPct, 60);
+
+  // Exact threshold unlocks free delivery
+  const exact = computeEffectiveShippingFee({
+    deliveryZone: 'outside_valley',
+    insideFee: 100,
+    outsideFee: 200,
+    subtotal: 2000,
+    freeShippingThreshold: 2000,
+  });
+  assert.equal(exact.baseFee, 200);
+  assert.equal(exact.effectiveFee, 0);
+  assert.equal(exact.freeByThreshold, true);
+  assert.equal(exact.progressPct, 100);
+
+  // Store pickup bypasses threshold completely
+  const pickup = computeEffectiveShippingFee({
+    deliveryZone: 'pickup',
+    insideFee: 100,
+    outsideFee: 200,
+    subtotal: 500,
+    freeShippingThreshold: 2000,
+  });
+  assert.equal(pickup.effectiveFee, 0);
+  assert.equal(pickup.freeByThreshold, false);
+
+  // Nudge shows one-tap button when enough stock
+  const nudge = computeFreeShippingNudge({
+    deliveryZone: 'inside_valley',
+    insideFee: 100,
+    outsideFee: 200,
+    unitPrice: 900,
+    qty: 1,
+    maxQty: 5,
+    freeShippingThreshold: 2000,
+    currency: 'NPR',
+  });
+  assert.equal(nudge.show, true);
+  assert.equal(nudge.unlocked, false);
+  assert.equal(nudge.addQtyNeeded, 2);
+  assert.equal(nudge.canAddOneTap, true);
+
+  // Nudge hides one-tap button when maxQty blocks adding enough items
+  const capped = computeFreeShippingNudge({
+    deliveryZone: 'inside_valley',
+    insideFee: 100,
+    outsideFee: 200,
+    unitPrice: 900,
+    qty: 1,
+    maxQty: 2,
+    freeShippingThreshold: 2000,
+    currency: 'NPR',
+  });
+  assert.equal(capped.canAddOneTap, false);
+
+  // Unlocked nudge shows savings
+  const unlocked = computeFreeShippingNudge({
+    deliveryZone: 'outside_valley',
+    insideFee: 100,
+    outsideFee: 200,
+    unitPrice: 1100,
+    qty: 2,
+    maxQty: 5,
+    freeShippingThreshold: 2000,
+    currency: 'NPR',
+  });
+  assert.equal(unlocked.show, true);
+  assert.equal(unlocked.unlocked, true);
+  assert.match(unlocked.label, /Free delivery unlocked/i);
+});
+
+test('abandonedCheckouts validates draftId, rejects short phone numbers, prunes TTL, and removes drafts', () => {
+  assert.equal(isValidDraftId('dr_12345678'), true);
+  assert.equal(isValidDraftId('short'), false);
+  assert.equal(isValidDraftId('../escape_attempt'), false);
+
+  const map = new Map<string, Map<string, AbandonedCheckoutDraft>>();
+  const t0 = Date.UTC(2026, 6, 1, 10, 0, 0);
+
+  // Rejects phone with fewer than 7 digits
+  const rejected = upsertAbandonedDraftInMap(
+    map,
+    {
+      draftId: 'dr_phone_short',
+      storeId: 'store-1',
+      productId: 'prod-1',
+      productName: 'Kurta',
+      qty: 1,
+      total: 1500,
+      currency: 'NPR',
+      deliveryZone: 'inside_valley',
+      customerName: 'Asha',
+      customerPhone: '123-45',
+      shippingAddress: 'Kathmandu',
+      channel: 'web',
+    },
+    t0
+  );
+  assert.equal(rejected, null);
+  assert.equal(map.size, 0);
+
+  // Saves valid draft
+  const saved = upsertAbandonedDraftInMap(
+    map,
+    {
+      draftId: 'dr_valid_001',
+      storeId: 'store-1',
+      productId: 'prod-1',
+      productName: 'Cotton Kurta',
+      selectedVariant: 'Black / M',
+      qty: 2,
+      total: 3000,
+      currency: 'NPR',
+      deliveryZone: 'inside_valley',
+      customerName: 'Sita',
+      customerPhone: '+977 980-123-4567',
+      shippingAddress: 'Patan',
+      channel: 'instagram',
+    },
+    t0
+  );
+  assert.ok(saved);
+  assert.equal(listAbandonedDraftsFromMap(map, 'store-1', t0 + 1000).length, 1);
+
+  // TTL prunes drafts older than 48h
+  const after49h = t0 + 49 * 60 * 60 * 1000;
+  assert.equal(listAbandonedDraftsFromMap(map, 'store-1', after49h).length, 0);
+  assert.equal(map.has('store-1'), false);
+
+  // Remove works cleanly
+  upsertAbandonedDraftInMap(
+    map,
+    {
+      draftId: 'dr_valid_002',
+      storeId: 'store-1',
+      productId: 'prod-2',
+      productName: 'Shawl',
+      qty: 1,
+      total: 2200,
+      currency: 'NPR',
+      deliveryZone: 'outside_valley',
+      customerName: 'Ram',
+      customerPhone: '9800000001',
+      shippingAddress: 'Pokhara',
+      channel: 'facebook',
+    },
+    t0
+  );
+  assert.equal(removeAbandonedDraftInMap(map, 'store-1', 'dr_valid_002'), true);
+  assert.equal(removeAbandonedDraftInMap(map, 'store-1', 'dr_valid_002'), false);
+  assert.equal(map.has('store-1'), false);
+});

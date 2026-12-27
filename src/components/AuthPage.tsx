@@ -249,6 +249,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             </span>
           </button>
 
+          <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2.5 text-xs text-[#475569] leading-relaxed">
+            <span className="font-semibold text-[#0F172A]">Invited as a salesperson?</span>{' '}
+            Don&apos;t create a new shop — click{' '}
+            <span className="font-medium text-[#0F172A]">Sign in with Google</span> above with the
+            Google email your owner invited to open the team inbox.
+          </div>
+
           <div className="relative flex items-center py-1">
             <div className="flex-grow border-t border-[#E2E8F0]" />
             <span className="px-3 text-xs text-[#64748B]">or continue with email</span>

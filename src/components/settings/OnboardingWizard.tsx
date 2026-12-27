@@ -71,6 +71,9 @@ interface OnboardingWizardProps {
   onSelectPage: (pageId: string) => void;
   onSelectPhone: (phoneNumberId: string) => void;
   onDisconnectAll: () => void;
+  enabledCouriers?: string[];
+  defaultCourier?: string;
+  onToggleCourier?: (courierName: string) => void;
   onSaveBasics: () => Promise<boolean>;
   onFinishOnboarding: () => Promise<void>;
 }
@@ -107,6 +110,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   onSelectPage,
   onSelectPhone,
   onDisconnectAll,
+  enabledCouriers = [],
+  defaultCourier = '',
+  onToggleCourier,
   onSaveBasics,
   onFinishOnboarding,
 }) => {
@@ -323,6 +329,47 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 className="w-full min-h-[42px] sm:min-h-[38px] px-3 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] font-mono tabular-nums text-[#0F172A]"
               />
             </div>
+
+            {onToggleCourier && (
+              <div className="sm:col-span-12 pt-2 border-t border-[#F1F5F9]">
+                <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2">
+                  <span className="font-medium text-[#475569]">
+                    Which couriers do you use? <span className="text-[#64748B] font-normal">(optional)</span>
+                  </span>
+                  <span className="text-[11px] text-[#64748B]">
+                    No API keys needed now — connect later from Dispatch
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {['Pathao Parcel', 'Nepal Can Move (NCM)', 'Upaya', 'Self Delivery'].map((name) => {
+                    const selected = enabledCouriers.some(
+                      (c) => c.toLowerCase() === name.toLowerCase()
+                    );
+                    const isPrimary =
+                      defaultCourier.trim().toLowerCase() === name.toLowerCase();
+                    return (
+                      <button
+                        key={name}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => onToggleCourier(name)}
+                        className={`inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          selected
+                            ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]'
+                            : 'bg-white border-[#E2E8F0] text-[#475569] hover:border-[#CBD5E1] hover:text-[#0F172A]'
+                        }`}
+                      >
+                        {selected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        <span>{name}</span>
+                        {selected && isPrimary && (
+                          <span className="text-[10px] font-mono opacity-80">· default</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="px-5 py-3.5 bg-[#F8FAFC] border-t border-[#E2E8F0] flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -430,7 +477,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 <span>Ready to open your Inbox</span>
               </h2>
               <p className="text-xs text-[#64748B] mt-0.5">
-                Quick live check of your shop profile, connected channels, and platform reliability.
+                Quick check of your shop details, connected channels, and ordering tools.
               </p>
             </div>
             <button

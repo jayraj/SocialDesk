@@ -65,8 +65,10 @@ interface PendingCallbackEntry {
   uid: string;
   storeId: string;
   flow: OAuthFlowType;
+  exchangeSecretHash?: string;
   code?: string;
   error?: string;
+  inProgress?: boolean;
   completed?: boolean;
   expiresAt: number;
 }
@@ -935,7 +937,16 @@ export function peekOAuthState(
 
 export function savePendingOAuthCallback(
   state: string,
-  entry: { uid: string; storeId: string; flow: OAuthFlowType; code?: string; error?: string; completed?: boolean }
+  entry: {
+    uid: string;
+    storeId: string;
+    flow: OAuthFlowType;
+    exchangeSecretHash?: string;
+    code?: string;
+    error?: string;
+    inProgress?: boolean;
+    completed?: boolean;
+  }
 ): void {
   const now = Date.now();
   for (const [key, cb] of pendingCallbacks.entries()) {
@@ -969,10 +980,32 @@ export function pollOrConsumeOAuthExchange(
   const cb = pendingCallbacks.get(incomingState);
   const now = Date.now();
 
+  const matchesExchangeSecret = (expectedHash: string | undefined): boolean => {
+    if (!exchangeSecret || !expectedHash) return false;
+    const expectedBuf = Buffer.from(expectedHash, 'utf8');
+    const actualBuf = Buffer.from(sha256Hex(exchangeSecret), 'utf8');
+    return (
+      expectedBuf.length === actualBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, actualBuf)
+    );
+  };
+
   if (!entry) {
-    if (cb && cb.completed && cb.expiresAt > now && cb.uid === uid && cb.storeId === storeId) {
-      pendingCallbacks.delete(incomingState);
-      return { status: 'already_completed', flow: cb.flow };
+    if (cb && cb.expiresAt > now && cb.uid === uid && cb.storeId === storeId) {
+      if (cb.exchangeSecretHash && !matchesExchangeSecret(cb.exchangeSecretHash)) {
+        return { status: 'invalid' };
+      }
+      if (cb.inProgress) {
+        return { status: 'pending', flow: cb.flow };
+      }
+      if (cb.completed) {
+        pendingCallbacks.delete(incomingState);
+        return { status: 'already_completed', flow: cb.flow };
+      }
+      if (cb.error) {
+        pendingCallbacks.delete(incomingState);
+        return { status: 'error', flow: cb.flow, error: cb.error };
+      }
     }
     return { status: 'invalid' };
   }
@@ -987,15 +1020,7 @@ export function pollOrConsumeOAuthExchange(
     return { status: 'invalid' };
   }
 
-  if (!exchangeSecret) {
-    return { status: 'invalid' };
-  }
-  const expectedBuf = Buffer.from(entry.exchangeSecretHash, 'utf8');
-  const actualBuf = Buffer.from(sha256Hex(exchangeSecret), 'utf8');
-  const secretValid =
-    expectedBuf.length === actualBuf.length &&
-    crypto.timingSafeEqual(expectedBuf, actualBuf);
-  if (!secretValid) {
+  if (!matchesExchangeSecret(entry.exchangeSecretHash)) {
     return { status: 'invalid' };
   }
 
@@ -1031,7 +1056,13 @@ export function consumeOAuthStateForUser(
 export function consumeOAuthState(
   incomingState: string | undefined,
   cookieNonce: string | undefined
-): { valid: boolean; uid?: string; storeId?: string; flow?: OAuthFlowType } {
+): {
+  valid: boolean;
+  uid?: string;
+  storeId?: string;
+  flow?: OAuthFlowType;
+  exchangeSecretHash?: string;
+} {
   if (!incomingState || !cookieNonce) return { valid: false };
   const entry = pendingStates.get(incomingState);
   if (!entry) return { valid: false };
@@ -1046,7 +1077,13 @@ export function consumeOAuthState(
     crypto.timingSafeEqual(expectedBuf, actualBuf);
 
   return valid
-    ? { valid: true, uid: entry.uid, storeId: entry.storeId, flow: entry.flow }
+    ? {
+        valid: true,
+        uid: entry.uid,
+        storeId: entry.storeId,
+        flow: entry.flow,
+        exchangeSecretHash: entry.exchangeSecretHash,
+      }
     : { valid: false };
 }
 

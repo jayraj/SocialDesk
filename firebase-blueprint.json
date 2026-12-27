@@ -35,6 +35,12 @@
           "type": "string",
           "format": "date-time"
         },
+        "claimedOnboardId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "storeName": {
           "type": "string",
           "minLength": 1,
@@ -49,6 +55,11 @@
         },
         "outsideValleyShippingFee": {
           "type": "number"
+        },
+        "freeShippingThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
         },
         "codEnabled": {
           "type": "boolean"
@@ -218,6 +229,32 @@
         "pathaoUsername": {
           "type": "string",
           "maxLength": 160
+        },
+        "ncmEnabled": {
+          "type": "boolean"
+        },
+        "ncmEnv": {
+          "type": "string",
+          "enum": ["sandbox", "live"]
+        },
+        "ncmBranchName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ncmBranchCode": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "upayaEnabled": {
+          "type": "boolean"
+        },
+        "upayaEnv": {
+          "type": "string",
+          "enum": ["sandbox", "live"]
+        },
+        "upayaConnectedLabel": {
+          "type": "string",
+          "maxLength": 120
         },
         "setupCompleted": {
           "type": "boolean"
@@ -929,6 +966,11 @@
           "type": "number",
           "minimum": 0,
           "maximum": 10000
+        },
+        "freeShippingThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
         },
         "codEnabled": {
           "type": "boolean"

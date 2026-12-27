@@ -7,21 +7,24 @@ import {
   CheckCircle2,
   Copy,
   Download,
-  ExternalLink,
   MapPin,
+  MessageSquare,
   MoreHorizontal,
-  PackageCheck,
+  Phone,
   Printer,
-  RefreshCw,
   Search,
   SlidersHorizontal,
   Truck,
   X,
 } from 'lucide-react';
-import { COURIER_PRESETS } from '../config/couriers';
+import { COURIER_PRESETS, getCourierProviderIdByName } from '../config/couriers';
 import { auth } from '../firebase';
-import { getCourierContact } from '../utils/courierContacts';
-import { PackingSlipModal } from './orders/PackingSlipModal';
+import { OrderDispatchSheet } from './orders/OrderDispatchSheet';
+import type { CourierBookingMeta } from './orders/OrderDispatchSheet';
+import { OrderTrackingSheet } from './orders/OrderTrackingSheet';
+import type { OrderTrackingInfo } from './orders/OrderTrackingSheet';
+import { PackingPrintMode, PackingSlipModal } from './orders/PackingSlipModal';
+import { CourierQuickConnectModal } from './settings/CourierQuickConnectModal';
 import { CollapsibleSection } from './ui/CollapsibleSection';
 import { ResponsiveSheet } from './ui/ResponsiveSheet';
 import {
@@ -38,6 +41,7 @@ import {
 import {
   CheckoutSubmission,
   Conversation,
+  CourierProviderId,
   Order,
   OrderStatus,
   Product,
@@ -66,6 +70,39 @@ import {
   resolveConversationForOrderOrCheckout,
 } from '../utils/orderNotifications';
 import { resolveColorSwatchFromOption } from '../utils/productColors';
+import { buildProductCheckoutUrl } from '../utils/paymentQr';
+
+interface AbandonedDraftItem {
+  draftId: string;
+  storeId: string;
+  productId: string;
+  productName: string;
+  selectedVariant?: string;
+  qty: number;
+  total: number;
+  currency: string;
+  deliveryZone: 'inside_valley' | 'outside_valley' | 'pickup';
+  customerName: string;
+  customerPhone: string;
+  shippingAddress: string;
+  channel: 'facebook' | 'instagram' | 'whatsapp' | 'web';
+  createdAt: number;
+  updatedAt: number;
+}
+
+function formatRelativeDraftAge(timestampMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+function digitsOnlyPhone(raw: string): string {
+  return String(raw || '').replace(/\D/g, '');
+}
 
 export interface OrdersDemoHandlers {
   onConfirmCod: (orderId: string) => string[];
@@ -105,6 +142,7 @@ interface OrdersViewProps {
   isOwner: boolean;
   isDemo?: boolean;
   demoHandlers?: OrdersDemoHandlers;
+  onDemoUpdateStore?: (patch: Partial<StoreProfile>) => void;
   store: StoreProfile;
   teamRoster: SalespersonOption[];
   orders: Order[];
@@ -113,6 +151,7 @@ interface OrdersViewProps {
   conversations?: Conversation[];
   initialRepFilter?: { uid: string; key: number } | null;
   initialStatusFilter?: { status: 'all' | 'cod_pending' | OrderStatus; key: number } | null;
+  onOpenCustomerChat?: (customerId: string) => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -132,6 +171,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   isOwner,
   isDemo = false,
   demoHandlers,
+  onDemoUpdateStore,
   store,
   teamRoster,
   orders,
@@ -140,6 +180,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   conversations = [],
   initialRepFilter = null,
   initialStatusFilter = null,
+  onOpenCustomerChat,
   onShowToast,
 }) => {
   const productColorsById = useMemo(() => {
@@ -151,7 +192,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     }
     return map;
   }, [products]);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'cod_pending' | OrderStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'urgent' | 'cod_pending' | OrderStatus>('all');
   const [ownerFilterUid, setOwnerFilterUid] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [openRowActionId, setOpenRowActionId] = useState<string | null>(null);
@@ -198,8 +239,10 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [paymentRefInput, setPaymentRefInput] = useState('');
   const [confirming, setConfirming] = useState(false);
   const [confirmingCodOrderId, setConfirmingCodOrderId] = useState<string | null>(null);
+  const [codGuardOrder, setCodGuardOrder] = useState<Order | null>(null);
   const [mobileToolsSheetOpen, setMobileToolsSheetOpen] = useState(false);
   const [mobileActionOrder, setMobileActionOrder] = useState<Order | null>(null);
+  const webCheckoutsSectionRef = React.useRef<HTMLDivElement | null>(null);
 
   const [dispatchTarget, setDispatchTarget] = useState<Order | null>(null);
   const [courierPartner, setCourierPartner] = useState(store.defaultCourier || 'Pathao Parcel');
@@ -209,28 +252,16 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [copiedParcelDetails, setCopiedParcelDetails] = useState(false);
   const [dispatching, setDispatching] = useState(false);
   const [bookingPathao, setBookingPathao] = useState(false);
-  const [pathaoBookingMeta, setPathaoBookingMeta] = useState<{
-    consignmentId: string;
-    deliveryFee: number;
-    isSandbox: boolean;
-    message: string;
-  } | null>(null);
+  const [pathaoBookingMeta, setPathaoBookingMeta] = useState<CourierBookingMeta | null>(null);
   const [pathaoBookingError, setPathaoBookingError] = useState<string | null>(null);
+  const [dispatchLabelPrinted, setDispatchLabelPrinted] = useState(false);
+  const [quickConnectProvider, setQuickConnectProvider] = useState<CourierProviderId | null>(null);
+  const [localCourierPatch, setLocalCourierPatch] = useState<Partial<StoreProfile>>({});
 
   const [trackTarget, setTrackTarget] = useState<Order | null>(null);
   const [trackingLoading, setTrackingLoading] = useState(false);
   const [trackingAdvancing, setTrackingAdvancing] = useState(false);
-  const [trackingInfo, setTrackingInfo] = useState<{
-    consignmentId: string;
-    orderNumber: string;
-    courier: string;
-    status: string;
-    deliveryFee: number;
-    trackingUrl: string;
-    isSandbox: boolean;
-    timeline: Array<{ status: string; time: string; description: string }>;
-    error?: string;
-  } | null>(null);
+  const [trackingInfo, setTrackingInfo] = useState<OrderTrackingInfo | null>(null);
 
   const [cancelTarget, setCancelTarget] = useState<Order | null>(null);
   const [cancelReason, setCancelReason] = useState('');
@@ -251,6 +282,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
   const [bulkConfirming, setBulkConfirming] = useState(false);
   const [packingSlipOrders, setPackingSlipOrders] = useState<Order[]>([]);
+  const [packingSlipMode, setPackingSlipMode] = useState<PackingPrintMode>('slip');
 
   const [subRefInputs, setSubRefInputs] = useState<Record<string, string>>({});
   const [confirmingSubId, setConfirmingSubId] = useState<string | null>(null);
@@ -260,57 +292,113 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [declineNotifyChat, setDeclineNotifyChat] = useState(true);
   const [declineNotifyMessage, setDeclineNotifyMessage] = useState('');
   const [declineMessageEdited, setDeclineMessageEdited] = useState(false);
+  const [abandonedDrafts, setAbandonedDrafts] = useState<AbandonedDraftItem[]>([]);
+  const [dismissingDraftId, setDismissingDraftId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isDemo || !storeId) {
+      setAbandonedDrafts([]);
+      return;
+    }
+    let cancelled = false;
+    const loadDrafts = async () => {
+      try {
+        const user = auth.currentUser;
+        if (!user) return;
+        const token = await user.getIdToken();
+        if (!token || cancelled) return;
+        const res = await fetch(
+          `/api/checkout-drafts?storeId=${encodeURIComponent(storeId)}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { ok?: boolean; drafts?: AbandonedDraftItem[] };
+        if (!cancelled && data.ok && Array.isArray(data.drafts)) {
+          setAbandonedDrafts(data.drafts);
+        }
+      } catch {
+        // non-blocking when offline
+      }
+    };
+    void loadDrafts();
+    const interval = window.setInterval(() => {
+      void loadDrafts();
+    }, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [isDemo, storeId, checkoutSubmissions.length]);
+
+  const handleDismissAbandonedDraft = async (draftId: string) => {
+    if (dismissingDraftId) return;
+    setDismissingDraftId(draftId);
+    const previous = abandonedDrafts;
+    setAbandonedDrafts((prev) => prev.filter((d) => d.draftId !== draftId));
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Sign in required');
+      const res = await fetch('/api/checkout-drafts/dismiss', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ storeId, draftId }),
+      });
+      if (!res.ok) {
+        setAbandonedDrafts(previous);
+        onShowToast('Could not dismiss draft right now.');
+        return;
+      }
+      onShowToast('Abandoned checkout dismissed.');
+    } catch {
+      setAbandonedDrafts(previous);
+      onShowToast('Could not dismiss draft right now.');
+    } finally {
+      setDismissingDraftId(null);
+    }
+  };
   const defaultCourierName = (
     store.defaultCourier ||
     (Array.isArray(store.enabledCouriers) ? store.enabledCouriers[0] : 'Pathao Parcel') ||
     ''
   ).trim();
-  const isPathaoApiConfigured = Boolean(store.pathaoEnabled);
+  const effectiveStore = useMemo<StoreProfile>(
+    () => ({ ...store, ...localCourierPatch }),
+    [store, localCourierPatch]
+  );
+  const isCourierProviderConnected = (providerId: CourierProviderId | null): boolean => {
+    if (providerId === 'pathao') return Boolean(effectiveStore.pathaoEnabled);
+    if (providerId === 'ncm') return Boolean(effectiveStore.ncmEnabled);
+    if (providerId === 'upaya') return Boolean(effectiveStore.upayaEnabled);
+    return false;
+  };
+  const getCourierProviderEnv = (providerId: CourierProviderId | null): 'sandbox' | 'live' => {
+    if (providerId === 'pathao') return effectiveStore.pathaoEnv === 'live' ? 'live' : 'sandbox';
+    if (providerId === 'ncm') return effectiveStore.ncmEnv === 'live' ? 'live' : 'sandbox';
+    if (providerId === 'upaya') return effectiveStore.upayaEnv === 'live' ? 'live' : 'sandbox';
+    return 'sandbox';
+  };
 
-  const secondaryCouriers = useMemo(() => {
-    const sourceNames = Array.isArray(store.enabledCouriers)
+  const courierOptions = useMemo(() => {
+    const enabled = Array.isArray(store.enabledCouriers)
       ? store.enabledCouriers
       : COURIER_PRESETS.map((c) => c.name);
     const seen = new Set<string>();
-    const list: { id: string; name: string }[] = [];
-    for (const raw of sourceNames) {
-      const clean = raw.trim();
+    const list: string[] = [];
+    for (const raw of [defaultCourierName, ...enabled]) {
+      const clean = (raw || '').trim();
       if (!clean) continue;
       const key = clean.toLowerCase();
-      if (key === defaultCourierName.toLowerCase() || seen.has(key)) continue;
+      if (seen.has(key)) continue;
       seen.add(key);
-      const preset = COURIER_PRESETS.find((c) => c.name.toLowerCase() === key);
-      list.push({ id: preset?.id || key, name: clean });
+      list.push(clean);
     }
     return list;
   }, [defaultCourierName, store.enabledCouriers]);
-
-  const selectedCourierPreset = useMemo(
-    () =>
-      COURIER_PRESETS.find(
-        (c) => c.name.toLowerCase() === courierPartner.trim().toLowerCase()
-      ) ?? null,
-    [courierPartner]
-  );
-
-  const isPathaoSelected = courierPartner.toLowerCase().includes('pathao');
-  const isKnownDropdownCourier =
-    (Boolean(defaultCourierName) &&
-      courierPartner.toLowerCase() === defaultCourierName.toLowerCase()) ||
-    secondaryCouriers.some(
-      (c) => c.name.toLowerCase() === courierPartner.trim().toLowerCase()
-    );
-  const dropdownCourierValue = isCustomCourier
-    ? '__custom__'
-    : isKnownDropdownCourier
-      ? defaultCourierName && courierPartner.toLowerCase() === defaultCourierName.toLowerCase()
-        ? defaultCourierName
-        : secondaryCouriers.find(
-            (c) => c.name.toLowerCase() === courierPartner.trim().toLowerCase()
-          )?.name || defaultCourierName || '__custom__'
-      : courierPartner
-        ? '__custom__'
-        : defaultCourierName || '__custom__';
 
   const getCourierCollectAmount = (order: Order): number => {
     const shippingFee = Math.max(0, Number(order.shippingFee) || 0);
@@ -330,6 +418,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setCopiedParcelDetails(false);
     setPathaoBookingMeta(null);
     setPathaoBookingError(null);
+    setDispatchLabelPrinted(false);
   };
 
   const dispatchMatchedConversation = useMemo(
@@ -419,14 +508,29 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         if (checkRes.status === 400) {
           const saved = await loadStoreSealedEsewaConnection(storeId);
           if (saved?.sealedToken) {
-            await fetch('/api/esewa/hydrate', {
+            const hydrateRes = await fetch('/api/esewa/hydrate', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${token}`,
               },
-              body: JSON.stringify({ storeId, sealedToken: saved.sealedToken }),
+              body: JSON.stringify({
+                storeId,
+                sealedToken: saved.sealedToken,
+                productCode: saved.productCode || store.esewaProductCode || '',
+                env: store.esewaEnv ?? 'sandbox',
+              }),
             });
+            const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+              ok?: boolean;
+              error?: string;
+            } | null;
+            if (!hydrateRes.ok || !hydrateData?.ok) {
+              throw new Error(
+                hydrateData?.error ||
+                  'Saved eSewa credentials could not be unlocked. Re-save your eSewa settings.'
+              );
+            }
             checkRes = await callCheckStatus();
           }
         }
@@ -468,7 +572,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         if (checkRes.status === 400) {
           const saved = await loadStoreSealedKhaltiConnection(storeId);
           if (saved?.sealedToken) {
-            await fetch('/api/khalti/hydrate', {
+            const hydrateRes = await fetch('/api/khalti/hydrate', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -476,6 +580,16 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               },
               body: JSON.stringify({ storeId, sealedToken: saved.sealedToken }),
             });
+            const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+              ok?: boolean;
+              error?: string;
+            } | null;
+            if (!hydrateRes.ok || !hydrateData?.ok) {
+              throw new Error(
+                hydrateData?.error ||
+                  'Saved Khalti credentials could not be unlocked. Re-save your Khalti settings.'
+              );
+            }
             checkRes = await callCheckStatus();
           }
         }
@@ -635,11 +749,33 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
   const codRiskMap = useMemo(() => buildCodRiskMap(orders), [orders]);
 
+  const isUrgentOrder = (o: Order): boolean => {
+    const paid = isOrderAlreadyPaid(o);
+    if (o.status === 'pending') return true;
+    if (o.status === 'confirmed' && o.paymentMethod !== 'cod' && !paid) return true;
+    if (o.status === 'shipped' && o.paymentMethod === 'cod' && !paid) return true;
+    if (
+      o.status === 'cancelled' &&
+      paid &&
+      (!o.settlementStatus || o.settlementStatus === 'pending_settlement')
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const urgentCount = useMemo(
+    () => visibleOrders.filter((o) => isUrgentOrder(o)).length,
+    [visibleOrders]
+  );
+
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return visibleOrders.filter((o) => {
       if (statusFilter !== 'all') {
-        if (statusFilter === 'cod_pending') {
+        if (statusFilter === 'urgent') {
+          if (!isUrgentOrder(o)) return false;
+        } else if (statusFilter === 'cod_pending') {
           if (o.status === 'cancelled' || o.paymentMethod !== 'cod' || isOrderAlreadyPaid(o)) {
             return false;
           }
@@ -945,177 +1081,47 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   };
 
 
-  const handleBookPathaoConsignment = async () => {
-    if (!dispatchTarget || bookingPathao) return;
-    if (isDemo) {
-      const demoCid = `PT-DEMO-${dispatchTarget.orderNumber.replace(/[^A-Z0-9]/gi, '').slice(-4)}-${Math.floor(100 + Math.random() * 900)}`;
-      setCourierPartner('Pathao Parcel');
-      setTrackingNumber(demoCid);
-      setPathaoBookingMeta({
-        consignmentId: demoCid,
-        deliveryFee: dispatchTarget.shippingFee || 100,
-        isSandbox: true,
-        message: 'Simulated Pathao sandbox waybill created for Demo Mode.',
-      });
-      onShowToast(`Demo Pathao waybill ${demoCid} ready. Click Mark Shipped to complete.`);
-      return;
-    }
-    const user = auth.currentUser;
-    if (!user) {
-      onShowToast('Please sign in again to book a consignment.');
-      return;
-    }
-    setPathaoBookingError(null);
-    setBookingPathao(true);
-    try {
-      const token = await user.getIdToken();
-      const totalQty = dispatchTarget.items.reduce((sum, item) => sum + (Number(item.qty) || 1), 0);
-      const itemSummary = dispatchTarget.items
-        .map((i) => `${i.productName}${i.variant ? ` (${i.variant})` : ''} x${i.qty}`)
-        .join(', ');
-      const res = await fetch('/api/pathao/book-consignment', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          storeId,
-          orderId: dispatchTarget.id,
-          orderNumber: dispatchTarget.orderNumber,
-          recipientName: dispatchTarget.customerName,
-          recipientPhone: dispatchTarget.customerPhone || '',
-          recipientAddress: dispatchTarget.shippingAddress || 'Kathmandu',
-          deliveryZone: dispatchTarget.deliveryZone || 'inside_valley',
-          amountToCollect: getCourierCollectAmount(dispatchTarget),
-          itemQuantity: Math.max(1, totalQty),
-          itemDescription: itemSummary || 'Social Shop Order',
-        }),
-      });
-      const data = (await res.json()) as {
-        success?: boolean;
-        consignmentId?: string;
-        trackingNumber?: string;
-        deliveryFee?: number;
-        isSandbox?: boolean;
-        message?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.success || !data.consignmentId) {
-        const msg = data.error || 'Could not book consignment with Pathao.';
-        setPathaoBookingError(msg);
-        onShowToast(msg);
-        return;
-      }
-      setCourierPartner('Pathao Parcel');
-      setTrackingNumber(data.consignmentId);
-      setPathaoBookingMeta({
-        consignmentId: data.consignmentId,
-        deliveryFee: Number(data.deliveryFee) || 0,
-        isSandbox: Boolean(data.isSandbox),
-        message: data.message || 'Consignment booked with Pathao.',
-      });
-      onShowToast(
-        `Pathao waybill ${data.consignmentId} generated${data.isSandbox ? ' (Sandbox)' : ''}. Click Mark Shipped to complete handover.`
-      );
-    } catch (err: unknown) {
-      const msg =
-        err instanceof Error ? err.message : 'Network error booking consignment with Pathao.';
-      setPathaoBookingError(msg);
-      onShowToast(msg);
-    } finally {
-      setBookingPathao(false);
-    }
-  };
+  const completeDispatch = async (
+    target: Order,
+    resolvedCourier: string,
+    resolvedTracking: string,
+    isSandboxBooking = false,
+    openLabelAfter = false
+  ) => {
+    const shippedSnapshot: Order = {
+      ...target,
+      status: 'shipped',
+      courierPartner: resolvedCourier,
+      trackingNumber: resolvedTracking,
+    };
 
-  const openTrackingSheet = async (order: Order) => {
-    setTrackTarget(order);
-    setTrackingInfo(null);
-    const cid = order.trackingNumber?.trim() || '';
-    if (!cid) return;
-    const user = auth.currentUser;
-    if (!user) return;
-    setTrackingLoading(true);
-    try {
-      const token = await user.getIdToken();
-      const qs = new URLSearchParams({
-        storeId,
-        consignmentId: cid,
-        orderNumber: order.orderNumber,
-      });
-      const res = await fetch(`/api/pathao/track?${qs.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = (await res.json()) as NonNullable<typeof trackingInfo>;
-        setTrackingInfo(data);
-      } else {
-        const errData = (await res.json().catch(() => ({}))) as { error?: string };
-        onShowToast(errData.error || 'Unable to fetch parcel tracking info.');
-      }
-    } catch {
-      onShowToast('Network error fetching parcel tracking.');
-    } finally {
-      setTrackingLoading(false);
-    }
-  };
-
-  const handleAdvanceTrackingSimulation = async () => {
-    if (!trackingInfo || trackingAdvancing) return;
-    const user = auth.currentUser;
-    if (!user) return;
-    setTrackingAdvancing(true);
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch('/api/pathao/simulate-step', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          storeId,
-          consignmentId: trackingInfo.consignmentId,
-        }),
-      });
-      const data = (await res.json()) as { ok?: boolean; tracking?: NonNullable<typeof trackingInfo> };
-      if (res.ok && data.tracking) {
-        setTrackingInfo(data.tracking);
-        onShowToast(`Parcel status updated: ${data.tracking.status}`);
-      }
-    } catch {
-      onShowToast('Could not advance simulated delivery step.');
-    } finally {
-      setTrackingAdvancing(false);
-    }
-  };
-
-  const handleDispatchSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!dispatchTarget || dispatching) return;
-    const resolvedCourier = courierPartner.trim() || 'Local Courier';
-    const resolvedTracking = trackingNumber.trim();
     if (isDemo && demoHandlers) {
       const deducted = demoHandlers.onDispatchOrder(
-        dispatchTarget.id,
+        target.id,
         resolvedCourier,
         resolvedTracking
       );
       onShowToast(
-        `${dispatchTarget.orderNumber} marked shipped via ${resolvedCourier}${
-          deducted.length > 0 ? ` · Stock deducted (${deducted.join(', ')})` : ''
-        }.`
+        `${target.orderNumber} marked shipped via ${resolvedCourier}${
+          isSandboxBooking ? ' (Test mode)' : ''
+        }${deducted.length > 0 ? ` · Stock deducted (${deducted.join(', ')})` : ''}.`
       );
       setDispatchTarget(null);
       setTrackingNumber('');
       setDispatchNotifyChat(true);
       setPathaoBookingMeta(null);
       setPathaoBookingError(null);
+      setDispatchLabelPrinted(false);
+      if (openLabelAfter) {
+        setPackingSlipMode('label');
+        setPackingSlipOrders([shippedSnapshot]);
+      }
       return;
     }
+
     setDispatching(true);
     try {
-      const result = await updateOrderStatus(storeId, dispatchTarget.id, 'shipped', {
+      const result = await updateOrderStatus(storeId, target.id, 'shipped', {
         courierPartner: resolvedCourier,
         trackingNumber: resolvedTracking,
       });
@@ -1123,19 +1129,19 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       let chatStatusMsg = '';
       if (dispatchNotifyChat && dispatchMatchedConversation) {
         try {
-          const isCodOrder = dispatchTarget.paymentMethod === 'cod';
+          const isCodOrder = target.paymentMethod === 'cod';
           const shippedMsg = buildOrderShippedNotificationText({
-            order: dispatchTarget,
+            order: target,
             courierPartner: resolvedCourier,
             trackingNumber: resolvedTracking,
             currency: store.currency,
             isCod: isCodOrder,
-            collectAmount: getCourierCollectAmount(dispatchTarget),
+            collectAmount: getCourierCollectAmount(target),
           });
           const notifyRes = await notifyCustomerInChat({
             storeId,
             conversation: dispatchMatchedConversation,
-            customerPhone: dispatchTarget.customerPhone,
+            customerPhone: target.customerPhone,
             text: shippedMsg,
             actorUid: currentUserUid,
             actorName: currentUserName,
@@ -1158,13 +1164,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           ? ` · Stock deducted (${result.deductedSummary.join(', ')})`
           : '';
       onShowToast(
-        `${dispatchTarget.orderNumber} marked shipped via ${resolvedCourier}${stockMsg}${chatStatusMsg}.`
+        `${target.orderNumber} marked shipped via ${resolvedCourier}${
+          isSandboxBooking ? ' (Test mode)' : ''
+        }${stockMsg}${chatStatusMsg}.`
       );
       setDispatchTarget(null);
       setTrackingNumber('');
       setDispatchNotifyChat(true);
       setPathaoBookingMeta(null);
       setPathaoBookingError(null);
+      setDispatchLabelPrinted(false);
+      if (openLabelAfter) {
+        setPackingSlipMode('label');
+        setPackingSlipOrders([shippedSnapshot]);
+      }
     } catch (err: unknown) {
       let msg = 'Could not mark order as shipped.';
       if (err instanceof Error) {
@@ -1179,6 +1192,263 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     } finally {
       setDispatching(false);
     }
+  };
+
+  const handleBookCourier = async (providerId: CourierProviderId) => {
+    if (!dispatchTarget || bookingPathao || dispatching) return;
+    const target = dispatchTarget;
+    const providerLabel =
+      providerId === 'pathao'
+        ? 'Pathao Parcel'
+        : providerId === 'ncm'
+          ? 'Nepal Can Move (NCM)'
+          : 'Upaya';
+
+    if (isDemo) {
+      const prefix = providerId === 'pathao' ? 'PT' : providerId === 'ncm' ? 'NCM' : 'UPY';
+      const demoCid = `${prefix}-DEMO-${target.orderNumber.replace(/[^A-Z0-9]/gi, '').slice(-4)}-${Math.floor(100 + Math.random() * 900)}`;
+      setCourierPartner(providerLabel);
+      setTrackingNumber(demoCid);
+      setDispatchLabelPrinted(false);
+      setPathaoBookingMeta({
+        consignmentId: demoCid,
+        deliveryFee: Math.max(0, Number(target.shippingFee) || 100),
+        isSandbox: true,
+        message: `Demo waybill created with ${providerLabel}.`,
+      });
+      onShowToast(`Booked with ${providerLabel} (${demoCid}). Print the label, then mark shipped.`);
+      return;
+    }
+
+    const user = auth.currentUser;
+    if (!user) {
+      onShowToast('Please sign in again to book a consignment.');
+      return;
+    }
+    setPathaoBookingError(null);
+    setBookingPathao(true);
+    try {
+      const token = await user.getIdToken();
+      const totalQty = target.items.reduce((sum, item) => sum + (Number(item.qty) || 1), 0);
+      const itemSummary = target.items
+        .map((i) => `${i.productName}${i.variant ? ` (${i.variant})` : ''} x${i.qty}`)
+        .join(', ');
+      const endpoint =
+        providerId === 'pathao'
+          ? '/api/pathao/book-consignment'
+          : `/api/couriers/${providerId}/book`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          storeId,
+          orderId: target.id,
+          orderNumber: target.orderNumber,
+          recipientName: target.customerName,
+          recipientPhone: target.customerPhone || '',
+          recipientAddress: target.shippingAddress || 'Kathmandu',
+          deliveryZone: target.deliveryZone || 'inside_valley',
+          amountToCollect: getCourierCollectAmount(target),
+          itemQuantity: Math.max(1, totalQty),
+          itemDescription: itemSummary || 'Social Shop Order',
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        consignmentId?: string;
+        deliveryFee?: number;
+        isSandbox?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.success || !data.consignmentId) {
+        const msg = data.error || `Could not book consignment with ${providerLabel}.`;
+        setPathaoBookingError(msg);
+        onShowToast(msg);
+        return;
+      }
+
+      // Persist waybill on the order while keeping current status until seller prints label & dispatches
+      await updateOrderStatus(storeId, target.id, target.status, {
+        courierPartner: providerLabel,
+        trackingNumber: data.consignmentId,
+      });
+
+      setCourierPartner(providerLabel);
+      setTrackingNumber(data.consignmentId);
+      setDispatchLabelPrinted(false);
+      setPathaoBookingMeta({
+        consignmentId: data.consignmentId,
+        deliveryFee: Number(data.deliveryFee) || 0,
+        isSandbox: Boolean(data.isSandbox),
+        message: data.message || `Consignment booked with ${providerLabel}.`,
+      });
+      onShowToast(
+        `Booked with ${providerLabel} (${data.consignmentId}). Print the label, then mark shipped.`
+      );
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : `Network error booking consignment with ${providerLabel}.`;
+      setPathaoBookingError(msg);
+      onShowToast(msg);
+    } finally {
+      setBookingPathao(false);
+    }
+  };
+
+  const openDispatchPrintPreview = (mode: PackingPrintMode) => {
+    if (!dispatchTarget) return;
+    const resolvedCourier = courierPartner.trim() || defaultCourierName || 'Local Courier';
+    const resolvedTracking = (pathaoBookingMeta?.consignmentId || trackingNumber || dispatchTarget.trackingNumber || '').trim();
+    const previewOrder: Order = {
+      ...dispatchTarget,
+      courierPartner: resolvedCourier,
+      trackingNumber: resolvedTracking,
+    };
+    setPackingSlipMode(mode);
+    setPackingSlipOrders([previewOrder]);
+    if (mode === 'label') {
+      setDispatchLabelPrinted(true);
+    }
+  };
+
+  const resolveTrackingProvider = (order: Order): CourierProviderId => {
+    const cid = (order.trackingNumber || '').toUpperCase();
+    if (cid.startsWith('NCM-')) return 'ncm';
+    if (cid.startsWith('UPY-')) return 'upaya';
+    return getCourierProviderIdByName(order.courierPartner || '') || 'pathao';
+  };
+
+  const openTrackingSheet = async (order: Order) => {
+    setTrackTarget(order);
+    setTrackingInfo(null);
+    const cid = order.trackingNumber?.trim() || '';
+    if (!cid) return;
+
+    if (isDemo) {
+      const nowLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      setTrackingInfo({
+        consignmentId: cid,
+        orderNumber: order.orderNumber,
+        courier: order.courierPartner || 'Courier',
+        status: 'Pickup Pending',
+        deliveryFee: order.shippingFee || 100,
+        trackingUrl: '',
+        isSandbox: true,
+        timeline: [
+          {
+            status: 'Pickup Pending',
+            time: nowLabel,
+            description: `Waybill ${cid} created for ${order.customerName} (${order.shippingAddress}).`,
+          },
+        ],
+      });
+      return;
+    }
+
+    const user = auth.currentUser;
+    if (!user) return;
+    const providerId = resolveTrackingProvider(order);
+    setTrackingLoading(true);
+    try {
+      const token = await user.getIdToken();
+      const qs = new URLSearchParams({
+        storeId,
+        consignmentId: cid,
+        orderNumber: order.orderNumber,
+      });
+      const trackUrl =
+        providerId === 'pathao'
+          ? `/api/pathao/track?${qs.toString()}`
+          : `/api/couriers/${providerId}/track?${qs.toString()}`;
+      const res = await fetch(trackUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as OrderTrackingInfo;
+        setTrackingInfo(data);
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        onShowToast(errData.error || 'Unable to fetch parcel tracking info.');
+      }
+    } catch {
+      onShowToast('Network error fetching parcel tracking.');
+    } finally {
+      setTrackingLoading(false);
+    }
+  };
+
+  const handleAdvanceTrackingSimulation = async () => {
+    if (!trackingInfo || trackingAdvancing || !trackTarget) return;
+    if (isDemo) {
+      const demoStages = ['Pickup Pending', 'Rider Assigned', 'Picked Up', 'Out for Delivery', 'Delivered'];
+      const currentIdx = demoStages.indexOf(trackingInfo.status);
+      const nextStatus = demoStages[Math.min(demoStages.length - 1, currentIdx + 1)];
+      if (nextStatus === trackingInfo.status) return;
+      const nowLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      setTrackingInfo({
+        ...trackingInfo,
+        status: nextStatus,
+        timeline: [
+          ...trackingInfo.timeline,
+          {
+            status: nextStatus,
+            time: nowLabel,
+            description: `${trackingInfo.courier} updated parcel status to ${nextStatus}.`,
+          },
+        ],
+      });
+      onShowToast(`Parcel status updated: ${nextStatus}`);
+      return;
+    }
+
+    const user = auth.currentUser;
+    if (!user) return;
+    const providerId = resolveTrackingProvider(trackTarget);
+    setTrackingAdvancing(true);
+    try {
+      const token = await user.getIdToken();
+      const stepUrl =
+        providerId === 'pathao'
+          ? '/api/pathao/simulate-step'
+          : `/api/couriers/${providerId}/simulate-step`;
+      const res = await fetch(stepUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          storeId,
+          consignmentId: trackingInfo.consignmentId,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; tracking?: OrderTrackingInfo };
+      if (res.ok && data.tracking) {
+        setTrackingInfo(data.tracking);
+        onShowToast(`Parcel status updated: ${data.tracking.status}`);
+      }
+    } catch {
+      onShowToast('Could not advance simulated delivery step.');
+    } finally {
+      setTrackingAdvancing(false);
+    }
+  };
+
+  const handleDispatchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dispatchTarget || dispatching || bookingPathao) return;
+    const resolvedCourier = courierPartner.trim() || defaultCourierName || 'Local Courier';
+    const resolvedTracking = (pathaoBookingMeta?.consignmentId || trackingNumber).trim();
+    await completeDispatch(
+      dispatchTarget,
+      resolvedCourier,
+      resolvedTracking,
+      Boolean(pathaoBookingMeta?.isSandbox)
+    );
   };
 
   const handleConfirmCodOrder = async (order: Order) => {
@@ -1209,6 +1479,15 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     } finally {
       setConfirmingCodOrderId(null);
     }
+  };
+
+  const requestConfirmCodOrder = (order: Order) => {
+    const risk = getCodRiskForPhone(codRiskMap, order.customerPhone);
+    if (risk && (risk.riskLevel === 'watch' || risk.riskLevel === 'high')) {
+      setCodGuardOrder(order);
+      return;
+    }
+    void handleConfirmCodOrder(order);
   };
 
   const toggleOrderSelected = (orderId: string) => {
@@ -1389,24 +1668,24 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   return (
     <div className="space-y-4 sm:space-y-5">
       {/* KPI Summary Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 sm:gap-4">
-        <div className="bg-white border border-[#E2E8F0] rounded-xl p-3.5 sm:p-4">
-          <div className="text-xs text-[#64748B]">Total Orders</div>
-          <div className="mt-1 text-xl sm:text-2xl font-mono tabular-nums font-semibold text-[#0F172A]">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-4">
+        <div className="bg-white border border-[#E2E8F0] rounded-xl p-3 sm:p-4">
+          <div className="text-[11px] sm:text-xs text-[#64748B]">Total Orders</div>
+          <div className="mt-0.5 sm:mt-1 text-lg sm:text-2xl font-mono tabular-nums font-semibold text-[#0F172A]">
             {metrics.totalCount}
           </div>
           {metrics.pendingSettlementCount > 0 && (
-            <div className="mt-1 text-[11px] font-medium text-[#DC2626]">
+            <div className="mt-0.5 text-[11px] font-medium text-[#DC2626]">
               {metrics.pendingSettlementCount} awaiting settlement
             </div>
           )}
         </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-xl p-3.5 sm:p-4">
-          <div className="text-xs text-[#64748B]">Ready to Ship</div>
-          <div className="mt-1 text-xl sm:text-2xl font-mono tabular-nums font-semibold text-[#D97706]">
+        <div className="bg-white border border-[#E2E8F0] rounded-xl p-3 sm:p-4">
+          <div className="text-[11px] sm:text-xs text-[#64748B]">Ready to Ship</div>
+          <div className="mt-0.5 sm:mt-1 text-lg sm:text-2xl font-mono tabular-nums font-semibold text-[#D97706]">
             {metrics.pendingCount}
           </div>
-          <div className="mt-1 text-[11px] text-[#64748B] line-clamp-2">
+          <div className="mt-0.5 text-[11px] text-[#64748B] line-clamp-2">
             Waiting courier handoff
             {metrics.codShippedUnpaidCount > 0
               ? ` · ${metrics.codShippedUnpaidCount} shipped COD (${formatMoney(
@@ -1416,12 +1695,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               : ''}
           </div>
         </div>
-        <div className="col-span-2 sm:col-span-1 bg-white border border-[#E2E8F0] rounded-xl p-3.5 sm:p-4">
-          <div className="text-xs text-[#64748B]">Collected Revenue</div>
-          <div className="mt-1 text-xl sm:text-2xl font-mono tabular-nums font-semibold text-[#16A34A]">
+        <div className="col-span-2 sm:col-span-1 bg-white border border-[#E2E8F0] rounded-xl p-3 sm:p-4">
+          <div className="text-[11px] sm:text-xs text-[#64748B]">Collected Revenue</div>
+          <div className="mt-0.5 sm:mt-1 text-lg sm:text-2xl font-mono tabular-nums font-semibold text-[#16A34A]">
             {formatMoney(metrics.activeRevenue, store.currency)}
           </div>
-          <div className="mt-1 text-[11px] text-[#64748B]">
+          <div className="mt-0.5 text-[11px] text-[#64748B]">
             From {metrics.confirmedPaidCount} paid order
             {metrics.confirmedPaidCount === 1 ? '' : 's'}
             {metrics.unpaidPendingCount > 0
@@ -1436,6 +1715,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
       {/* Incoming Guest Web Checkouts awaiting owner payment/order confirmation */}
       {pendingWebCheckouts.length > 0 && (
+        <div ref={webCheckoutsSectionRef}>
         <CollapsibleSection
           defaultOpen={true}
           title={`Incoming Web Checkouts (${pendingWebCheckouts.length})`}
@@ -1578,7 +1858,33 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         className="w-full sm:w-44 min-h-[42px] sm:min-h-[34px] px-2.5 py-1 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] font-mono text-xs text-[#0F172A]"
                       />
                     )}
-                    <div className="flex items-center gap-2 w-full sm:w-auto">
+                    <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                      {sub.customerPhone && (
+                        <a
+                          href={`tel:${sub.customerPhone.replace(/[^+\d]/g, '')}`}
+                          className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-xs font-medium text-[#0F172A] inline-flex items-center justify-center gap-1.5 hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                        >
+                          <Phone className="w-3.5 h-3.5 text-[#16A34A]" />
+                          <span>Call</span>
+                        </a>
+                      )}
+                      {(() => {
+                        const matchedSubConv = resolveConversationForOrderOrCheckout(conversations, {
+                          conversationId: sub.conversationId,
+                          customerPhone: sub.customerPhone,
+                        });
+                        if (!onOpenCustomerChat || !matchedSubConv?.customerId) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => onOpenCustomerChat(matchedSubConv.customerId)}
+                            className="min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-xs font-medium text-[#2563EB] inline-flex items-center justify-center gap-1.5 hover:bg-[#EFF6FF] whitespace-nowrap shrink-0"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>Chat</span>
+                          </button>
+                        );
+                      })()}
                       <button
                         type="button"
                         onClick={() => void handleConfirmWebCheckout(sub)}
@@ -1617,15 +1923,155 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             })}
           </div>
         </CollapsibleSection>
+        </div>
+      )}
+
+      {/* Abandoned Checkouts awaiting one-tap WhatsApp / Call recovery */}
+      {abandonedDrafts.length > 0 && (
+        <CollapsibleSection
+          defaultOpen={true}
+          title={`Abandoned Checkouts (${abandonedDrafts.length})`}
+          summary="Shoppers who entered their phone on a product link but didn't finish paying"
+          badgeText={`${abandonedDrafts.length} to recover`}
+          className="border-[#FDE68A]"
+        >
+          <div className="divide-y divide-[#E2E8F0] -m-4 sm:-m-5">
+            {abandonedDrafts.map((draft) => {
+              const phoneDigits = digitsOnlyPhone(draft.customerPhone);
+              const origin = typeof window !== 'undefined' ? window.location.origin : '';
+              const buyUrl = origin
+                ? buildProductCheckoutUrl({
+                    origin,
+                    storeId: draft.storeId,
+                    productId: draft.productId,
+                    variant: draft.selectedVariant,
+                    channel: draft.channel === 'web' ? undefined : draft.channel,
+                  })
+                : '';
+              const greetingName = draft.customerName.trim() || 'there';
+              const waMessage = [
+                `Hi ${greetingName}, we saw you were checking out ${draft.productName}${draft.selectedVariant ? ` (${draft.selectedVariant})` : ''} at ${store.storeName || 'our shop'}.`,
+                `Need help finishing your order? Tap here to complete it in one step: ${buyUrl}`,
+              ]
+                .filter(Boolean)
+                .join(' ');
+              const waHref =
+                phoneDigits.length >= 7
+                  ? `https://wa.me/${phoneDigits}?text=${encodeURIComponent(waMessage)}`
+                  : '';
+              const telHref = phoneDigits.length >= 7 ? `tel:${phoneDigits}` : '';
+              const currencyCode = (draft.currency || store.currency) as StoreProfile['currency'];
+
+              return (
+                <div
+                  key={draft.draftId}
+                  className="p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-semibold text-[#0F172A]">
+                        {draft.customerName.trim() || 'Shopper'}
+                      </span>
+                      <span className="text-[#CBD5E1]">·</span>
+                      <span className="font-mono tabular-nums text-[#334155]">
+                        {draft.customerPhone}
+                      </span>
+                      <span className="text-[#CBD5E1]">·</span>
+                      <span className="font-mono tabular-nums text-[#64748B]">
+                        {formatRelativeDraftAge(draft.updatedAt)}
+                      </span>
+                    </div>
+
+                    <div className="text-sm font-semibold text-[#0F172A] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <span>
+                        {draft.qty}× {draft.productName}
+                      </span>
+                      {draft.selectedVariant && (
+                        <span className="font-medium text-[#475569]">
+                          ({draft.selectedVariant})
+                        </span>
+                      )}
+                      <span className="mx-0.5 text-[#CBD5E1]">·</span>
+                      <span className="font-mono tabular-nums">
+                        {formatMoney(draft.total, currencyCode)}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#64748B]">
+                      <span>{deliveryZoneLabel(draft.deliveryZone)}</span>
+                      {draft.shippingAddress.trim() && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="truncate max-w-xs">{draft.shippingAddress}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    {waHref && (
+                      <a
+                        href={waHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-semibold whitespace-nowrap transition-colors"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        <span>WhatsApp</span>
+                      </a>
+                    )}
+                    {telHref && (
+                      <a
+                        href={telHref}
+                        className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-xs font-semibold text-[#0F172A] whitespace-nowrap transition-colors"
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                        <span>Call</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      disabled={dismissingDraftId === draft.draftId}
+                      onClick={() => void handleDismissAbandonedDraft(draft.draftId)}
+                      className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#FEF2F2] text-xs font-medium text-[#64748B] hover:text-[#DC2626] disabled:opacity-50 whitespace-nowrap transition-colors"
+                    >
+                      {dismissingDraftId === draft.draftId ? '...' : 'Dismiss'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </CollapsibleSection>
       )}
 
       {/* Filter Toolbar & Orders List / Table */}
       <section className="bg-white border border-[#E2E8F0] rounded-xl overflow-hidden">
         <div className="p-3.5 sm:p-4 border-b border-[#E2E8F0] space-y-2.5">
+          {pendingWebCheckouts.length > 0 && (
+            <div className="md:hidden flex items-center justify-between gap-2 pb-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  webCheckoutsSectionRef.current?.scrollIntoView({
+                    behavior: 'smooth',
+                    block: 'start',
+                  })
+                }
+                className="inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1 rounded-md border border-[#BFDBFE] bg-[#EFF6FF] text-[11px] font-semibold text-[#1D4ED8] whitespace-nowrap"
+              >
+                <BadgeCheck className="w-3.5 h-3.5" />
+                <span className="tabular-nums">
+                  {pendingWebCheckouts.length} Web Checkout{pendingWebCheckouts.length === 1 ? '' : 's'} Pending
+                </span>
+              </button>
+            </div>
+          )}
           <div className="flex items-center gap-1 p-1 bg-[#F1F5F9] rounded-lg overflow-x-auto">
             {(
               [
                 { id: 'all', label: 'All' },
+                { id: 'urgent', label: urgentCount > 0 ? `Urgent (${urgentCount})` : 'Urgent' },
                 { id: 'pending', label: 'Pending' },
                 { id: 'cod_pending', label: 'COD Collect' },
                 { id: 'confirmed', label: 'Confirmed' },
@@ -1638,7 +2084,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setStatusFilter(tab.id)}
-                className={`min-h-[38px] sm:min-h-[30px] px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                className={`min-h-[38px] sm:min-h-[30px] px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 tabular-nums ${
                   statusFilter === tab.id
                     ? 'bg-white text-[#0F172A] shadow-xs'
                     : 'text-[#64748B] hover:text-[#0F172A]'
@@ -1750,11 +2196,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => setPackingSlipOrders(selectedOrdersList)}
+                  onClick={() => {
+                    setPackingSlipMode('slip');
+                    setPackingSlipOrders(selectedOrdersList);
+                  }}
                   className="inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1 rounded-lg bg-[#0F172A] text-white text-[11px] font-semibold hover:bg-[#1E293B]"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  <span>Print {selectedOrdersList.length} Slip{selectedOrdersList.length === 1 ? '' : 's'}</span>
+                  <span>Print {selectedOrdersList.length} Bill{selectedOrdersList.length === 1 ? '' : 's'}</span>
                 </button>
               </div>
             </div>
@@ -1797,28 +2246,46 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   (!order.settlementStatus || order.settlementStatus === 'pending_settlement');
 
                 return (
-                  <div key={order.id} className="p-3.5 space-y-2.5 text-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={selectedOrderIds.includes(order.id)}
-                            onChange={() => toggleOrderSelected(order.id)}
-                            aria-label={`Select order ${order.orderNumber}`}
-                            className="rounded border-[#CBD5E1]"
-                          />
-                          <span className="font-mono font-semibold text-[#0F172A]">
-                            {order.orderNumber}
-                          </span>
-                          <span className="text-[#CBD5E1]">·</span>
-                          <span className="text-[11px] text-[#475569]">
-                            {paymentMethodLabel(order.paymentMethod)}
+                  <div key={order.id} className="p-4 space-y-3 text-xs bg-white">
+                    {/* Top header: Checkbox gutter + aligned Content & Amount */}
+                    <div className="flex items-start gap-3">
+                      <label className="pt-0.5 -m-1.5 p-1.5 inline-flex items-center justify-center shrink-0 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={selectedOrderIds.includes(order.id)}
+                          onChange={() => toggleOrderSelected(order.id)}
+                          aria-label={`Select order ${order.orderNumber}`}
+                          className="w-4 h-4 rounded border-[#CBD5E1] text-[#2563EB] focus:ring-[#2563EB]/30"
+                        />
+                      </label>
+
+                      <div className="flex-1 min-w-0 space-y-1">
+                        {/* Primary row: Customer Name + Amount */}
+                        <div className="flex items-baseline justify-between gap-2.5">
+                          <div className="font-semibold text-[14px] leading-snug text-[#0F172A] truncate">
+                            {order.customerName}
+                          </div>
+                          <div className="text-[14px] font-mono tabular-nums font-semibold text-[#0F172A] shrink-0 whitespace-nowrap">
+                            {formatMoney(order.total, store.currency)}
+                          </div>
+                        </div>
+
+                        {/* Secondary row: Order # · Payment · Status */}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0 text-[11px] text-[#64748B]">
+                            <span className="font-mono font-medium text-[#334155] whitespace-nowrap">
+                              {order.orderNumber}
+                            </span>
+                            <span className="text-[#CBD5E1]" aria-hidden="true">·</span>
+                            <span className="whitespace-nowrap">
+                              {paymentMethodLabel(order.paymentMethod)}
+                            </span>
+                          </div>
+                          <span className={`text-[11px] font-semibold whitespace-nowrap shrink-0 ${meta.textClass}`}>
+                            {meta.label}
                           </span>
                         </div>
-                        <div className="mt-0.5 font-semibold text-sm text-[#0F172A] truncate">
-                          {order.customerName}
-                        </div>
+
                         {order.paymentMethod === 'cod' && (() => {
                           const risk = getCodRiskForPhone(codRiskMap, order.customerPhone);
                           if (!risk) return null;
@@ -1836,119 +2303,152 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           );
                         })()}
                       </div>
-                      <div className="text-right shrink-0">
-                        <div className="text-sm font-mono tabular-nums font-semibold text-[#0F172A]">
-                          {formatMoney(order.total, store.currency)}
-                        </div>
-                        <div className={`text-[11px] font-semibold ${meta.textClass}`}>
-                          {meta.label}
-                        </div>
-                      </div>
                     </div>
 
-                    <div className="text-xs text-[#334155] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                      {order.items.map((item, idx) => {
-                        const swatch = item.variant
-                          ? resolveColorSwatchFromOption(
-                              item.variant,
-                              productColorsById.get(item.productId)
-                            )
-                          : null;
-                        return (
-                          <span key={`${order.id}-mi-${idx}`} className="inline-flex items-center gap-1">
-                            <span>{item.qty}× {item.productName}</span>
-                            {item.variant && (
-                              <span className="inline-flex items-center gap-1 text-[#475569]">
-                                <span>(</span>
-                                {swatch && (
-                                  <span
-                                    className="w-2.5 h-2.5 rounded-full border border-[#CBD5E1] shrink-0"
-                                    style={{ backgroundColor: swatch.hex }}
-                                  />
-                                )}
-                                <span>{item.variant})</span>
+                    {/* Items & Delivery Details (indented cleanly to match content column) */}
+                    <div className="pl-7 space-y-2">
+                      <div className="text-[12px] text-[#1E293B] space-y-0.5">
+                        {order.items.map((item, idx) => {
+                          const swatch = item.variant
+                            ? resolveColorSwatchFromOption(
+                                item.variant,
+                                productColorsById.get(item.productId)
+                              )
+                            : null;
+                          return (
+                            <div
+                              key={`${order.id}-mi-${idx}`}
+                              className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 leading-snug"
+                            >
+                              <span className="font-mono tabular-nums text-[#64748B]">
+                                {item.qty}×
                               </span>
-                            )}
-                            {idx < order.items.length - 1 ? <span>,</span> : null}
-                          </span>
-                        );
-                      })}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#64748B]">
-                      <span>{channelLabel(order.channel)}</span>
-                      {order.deliveryZone && (
-                        <>
-                          <span>·</span>
-                          <span>{deliveryZoneLabel(order.deliveryZone)}</span>
-                        </>
-                      )}
-                      {order.customerPhone && (
-                        <>
-                          <span>·</span>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyPhone(order.id, order.customerPhone!)}
-                            className="inline-flex items-center gap-1 font-mono text-[#0F172A] underline decoration-[#CBD5E1]"
-                          >
-                            <span>{order.customerPhone}</span>
-                            {copiedPhoneOrderId === order.id ? (
-                              <Check className="w-3 h-3 text-[#16A34A]" />
-                            ) : (
-                              <Copy className="w-3 h-3 text-[#64748B]" />
-                            )}
-                          </button>
-                        </>
-                      )}
-                      <span>·</span>
-                      <span className="font-mono tabular-nums">{formatTimestamp(order.createdAt)}</span>
-                    </div>
-
-                    {order.shippingAddress && (
-                      <div className="text-[11px] text-[#64748B] truncate">
-                        Ship to: {order.shippingAddress}
+                              <span className="font-medium text-[#0F172A]">{item.productName}</span>
+                              {item.variant && (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-[#64748B]">
+                                  {swatch && (
+                                    <span
+                                      className="w-2.5 h-2.5 rounded-full border border-[#CBD5E1] shrink-0"
+                                      style={{ backgroundColor: swatch.hex }}
+                                    />
+                                  )}
+                                  <span>{item.variant}</span>
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
-                    )}
 
-                    {order.confirmedByName && (
-                      <div className="text-[11px] font-medium text-[#16A34A]">
-                        Confirmed by{' '}
-                        {order.confirmedByUid === currentUserUid ? 'You' : order.confirmedByName}
-                        {order.confirmedAt ? ` · ${formatTimestamp(order.confirmedAt)}` : ''}
-                      </div>
-                    )}
-
-                    {(order.courierPartner || order.paymentReference) && (
-                      <div className="text-[11px] font-mono text-[#475569] flex flex-wrap gap-2">
-                        {order.courierPartner && (
-                          <span>
-                            {order.courierPartner}
-                            {order.trackingNumber ? ` · ${order.trackingNumber}` : ''}
-                          </span>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#64748B]">
+                        <span>{channelLabel(order.channel)}</span>
+                        {order.deliveryZone && (
+                          <>
+                            <span className="text-[#CBD5E1]" aria-hidden="true">·</span>
+                            <span>{deliveryZoneLabel(order.deliveryZone)}</span>
+                          </>
                         )}
-                        {order.paymentReference && (
-                          <span className="text-[#16A34A]">Ref: {order.paymentReference}</span>
+                        {order.customerPhone && (
+                          <>
+                            <span className="text-[#CBD5E1]" aria-hidden="true">·</span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyPhone(order.id, order.customerPhone!)}
+                              className="inline-flex items-center gap-1 font-mono text-[#0F172A] underline decoration-[#CBD5E1] whitespace-nowrap"
+                            >
+                              <span>{order.customerPhone}</span>
+                              {copiedPhoneOrderId === order.id ? (
+                                <Check className="w-3 h-3 text-[#16A34A]" />
+                              ) : (
+                                <Copy className="w-3 h-3 text-[#64748B]" />
+                              )}
+                            </button>
+                          </>
                         )}
-                      </div>
-                    )}
-
-                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#F1F5F9]">
-                      <span className="text-[11px] font-medium text-[#475569] truncate">
-                        Handled by:{' '}
-                        <span className="text-[#0F172A]">
-                          {ownerUid === currentUserUid
-                            ? 'You'
-                            : getOrderOwnerName(order) || 'Unassigned'}
+                        <span className="text-[#CBD5E1]" aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums whitespace-nowrap">
+                          {formatTimestamp(order.createdAt)}
                         </span>
+                      </div>
+
+                      {order.shippingAddress && (
+                        <div className="text-[11px] text-[#64748B] leading-snug line-clamp-2">
+                          {order.shippingAddress}
+                        </div>
+                      )}
+
+                      {order.confirmedByName && (
+                        <div className="text-[11px] font-medium text-[#15803D]">
+                          Confirmed by{' '}
+                          {order.confirmedByUid === currentUserUid ? 'You' : order.confirmedByName}
+                          {order.confirmedAt ? ` · ${formatTimestamp(order.confirmedAt)}` : ''}
+                        </div>
+                      )}
+
+                      {(order.courierPartner || order.paymentReference) && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#F1F5F9] text-[11px] font-mono text-[#475569] flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                          {order.courierPartner && (
+                            <span className="min-w-0 truncate">
+                              <span className="font-sans font-medium text-[#334155]">
+                                {order.courierPartner}
+                              </span>
+                              {order.trackingNumber ? ` · ${order.trackingNumber}` : ''}
+                            </span>
+                          )}
+                          {order.paymentReference && (
+                            <span className="text-[#15803D] whitespace-nowrap">
+                              Ref: {order.paymentReference}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Footer: Owner + Call/Chat + Primary Action + More */}
+                    <div className="pl-7 pt-2 border-t border-[#F1F5F9] flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-[#64748B] truncate min-w-0">
+                        {ownerUid === currentUserUid
+                          ? 'Handled by You'
+                          : `By ${getOrderOwnerName(order) || 'Unassigned'}`}
                       </span>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0 ml-auto flex-wrap justify-end">
+                        {order.customerPhone && (
+                          <a
+                            href={`tel:${order.customerPhone.replace(/[^+\d]/g, '')}`}
+                            aria-label={`Call ${order.customerName}`}
+                            className="inline-flex items-center gap-1 min-h-[40px] px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] text-xs font-medium hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                          >
+                            <Phone className="w-3.5 h-3.5 text-[#16A34A]" />
+                            <span>Call</span>
+                          </a>
+                        )}
+                        {(() => {
+                          const matchedConv = resolveConversationForOrderOrCheckout(conversations, {
+                            conversationId: order.conversationId,
+                            customerId: order.customerId,
+                            customerPhone: order.customerPhone,
+                          });
+                          const targetCustomerId = matchedConv?.customerId || order.customerId;
+                          if (!onOpenCustomerChat || !targetCustomerId) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => onOpenCustomerChat(targetCustomerId)}
+                              aria-label={`Open chat for ${order.customerName}`}
+                              className="inline-flex items-center gap-1 min-h-[40px] px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-[#2563EB] text-xs font-medium hover:bg-[#EFF6FF] whitespace-nowrap shrink-0"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              <span>Chat</span>
+                            </button>
+                          );
+                        })()}
                         {canConfirmCod ? (
                           <button
                             type="button"
-                            onClick={() => void handleConfirmCodOrder(order)}
+                            onClick={() => requestConfirmCodOrder(order)}
                             disabled={confirmingCodOrderId === order.id}
-                            className="inline-flex items-center gap-1 min-h-[42px] px-3.5 py-1.5 rounded-lg bg-[#16A34A] text-white text-xs font-semibold hover:bg-[#15803D] disabled:opacity-50 whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-lg bg-[#16A34A] text-white text-xs font-semibold hover:bg-[#15803D] disabled:opacity-50 whitespace-nowrap"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>
@@ -1959,7 +2459,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           <button
                             type="button"
                             onClick={() => openDispatch(order)}
-                            className="inline-flex items-center gap-1 min-h-[42px] px-3.5 py-1.5 rounded-lg bg-[#0F172A] text-white text-xs font-semibold hover:bg-[#1E293B] whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-lg bg-[#0F172A] text-white text-xs font-semibold hover:bg-[#1E293B] whitespace-nowrap"
                           >
                             <Truck className="w-3.5 h-3.5" />
                             <span>Dispatch</span>
@@ -1975,7 +2475,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                   : ''
                               );
                             }}
-                            className="inline-flex items-center gap-1 min-h-[42px] px-3.5 py-1.5 rounded-lg bg-[#16A34A] text-white text-xs font-semibold hover:bg-[#15803D] whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-lg bg-[#16A34A] text-white text-xs font-semibold hover:bg-[#15803D] whitespace-nowrap"
                           >
                             <BadgeCheck className="w-3.5 h-3.5" />
                             <span>
@@ -1988,7 +2488,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           <button
                             type="button"
                             onClick={() => openSettleDialog(order)}
-                            className="inline-flex items-center gap-1 min-h-[42px] px-3.5 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold whitespace-nowrap"
                           >
                             <Banknote className="w-3.5 h-3.5" />
                             <span>Settle</span>
@@ -1997,7 +2497,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           <button
                             type="button"
                             onClick={() => void openTrackingSheet(order)}
-                            className="inline-flex items-center gap-1 min-h-[42px] px-3 py-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8] text-xs font-semibold hover:bg-[#DBEAFE] whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8] text-xs font-semibold hover:bg-[#DBEAFE] whitespace-nowrap"
                           >
                             <MapPin className="w-3.5 h-3.5" />
                             <span>Track</span>
@@ -2008,7 +2508,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           type="button"
                           onClick={() => setMobileActionOrder(order)}
                           aria-label={`More actions for ${order.orderNumber}`}
-                          className="min-h-[42px] min-w-[42px] px-2.5 flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:text-[#0F172A]"
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:text-[#0F172A]"
                         >
                           <MoreHorizontal className="w-4 h-4" />
                         </button>
@@ -2263,7 +2763,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           {canConfirmCod ? (
                             <button
                               type="button"
-                              onClick={() => void handleConfirmCodOrder(order)}
+                              onClick={() => requestConfirmCodOrder(order)}
                               disabled={confirmingCodOrderId === order.id}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#16A34A] text-white text-xs font-semibold hover:bg-[#15803D] disabled:opacity-50 transition-colors shadow-xs cursor-pointer"
                             >
@@ -2389,12 +2889,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                         type="button"
                                         onClick={() => {
                                           setOpenRowActionId(null);
+                                          setPackingSlipMode('slip');
                                           setPackingSlipOrders([order]);
                                         }}
                                         className="w-full px-3 py-2 text-left text-[#0F172A] hover:bg-[#F8FAFC] flex items-center gap-2 font-medium cursor-pointer"
                                       >
                                         <Printer className="w-3.5 h-3.5 text-[#64748B]" />
-                                        <span>Print Packing Slip</span>
+                                        <span>Print Bill / Invoice</span>
                                       </button>
                                     )}
                                     {showCopyPhoneInMenu && (
@@ -2545,7 +3046,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   type="button"
                   onClick={() => {
                     setMobileActionOrder(null);
-                    void handleConfirmCodOrder(order);
+                    requestConfirmCodOrder(order);
                   }}
                   className="w-full min-h-[48px] px-4 py-3 flex items-center gap-3 text-left font-semibold text-[#15803D] bg-white hover:bg-[#F8FAFC]"
                 >
@@ -2593,12 +3094,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   type="button"
                   onClick={() => {
                     setMobileActionOrder(null);
+                    setPackingSlipMode('slip');
                     setPackingSlipOrders([order]);
                   }}
                   className="w-full min-h-[48px] px-4 py-3 flex items-center gap-3 text-left font-medium text-[#0F172A] bg-white hover:bg-[#F8FAFC]"
                 >
                   <Printer className="w-4 h-4 text-[#64748B]" />
-                  <span>Print Packing Slip</span>
+                  <span>Print Bill / Invoice</span>
                 </button>
               )}
               {order.status === 'shipped' && order.trackingNumber && (
@@ -2689,428 +3191,83 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         </div>
       </ResponsiveSheet>
 
-      <ResponsiveSheet
-        open={Boolean(dispatchTarget)}
-        onClose={() => setDispatchTarget(null)}
-        onSubmit={handleDispatchSubmit}
-        title={dispatchTarget ? `Dispatch Courier · ${dispatchTarget.orderNumber}` : 'Dispatch Courier'}
-        subtitle={
-          dispatchTarget
-            ? `${dispatchTarget.customerName}${dispatchTarget.customerPhone ? ` (${dispatchTarget.customerPhone})` : ''} · ${dispatchTarget.shippingAddress}${dispatchTarget.deliveryZone ? ` · ${deliveryZoneLabel(dispatchTarget.deliveryZone)}` : ''}`
-            : undefined
-        }
-        maxWidthClass="sm:max-w-sm"
-        footer={
-          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setDispatchTarget(null)}
-              className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-lg border border-[#E2E8F0] bg-white font-medium text-[#475569]"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={dispatching}
-              className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-lg bg-[#0F172A] text-white font-semibold hover:bg-[#1E293B] disabled:opacity-50"
-            >
-              {dispatching ? 'Updating...' : 'Mark Shipped'}
-            </button>
-          </div>
-        }
-      >
-        {dispatchTarget && (
-          <>
-            {(() => {
-              const isCodOrder = dispatchTarget.paymentMethod === 'cod';
-              const shippingFee = Math.max(0, Number(dispatchTarget.shippingFee) || 0);
-              const subtotal = Math.max(0, Number(dispatchTarget.subtotal) || 0);
-              const collectAmount = getCourierCollectAmount(dispatchTarget);
-              return (
-                <div className="px-3 py-2 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] font-mono text-[11px] text-[#0F172A] space-y-0.5">
-                  <div className="flex items-center justify-between gap-2 font-semibold">
-                    <span>
-                      {isCodOrder ? 'Courier Collect (COD):' : 'Shipping Fee:'}
-                    </span>
-                    <span>{formatMoney(collectAmount, store.currency)}</span>
-                  </div>
-                  <div className="text-[10px] text-[#64748B]">
-                    {isCodOrder
-                      ? `Items ${formatMoney(subtotal, store.currency)} + Shipping ${formatMoney(shippingFee, store.currency)}`
-                      : 'Non-COD order · Shipping fee only'}
-                  </div>
-                </div>
-              );
-            })()}
+      <OrderDispatchSheet
+        order={dispatchTarget}
+        store={effectiveStore}
+        isOwner={isOwner}
+        isDemo={isDemo}
+        defaultCourierName={defaultCourierName}
+        courierOptions={courierOptions}
+        courierPartner={courierPartner}
+        isCustomCourier={isCustomCourier}
+        trackingNumber={trackingNumber}
+        notifyChat={dispatchNotifyChat}
+        matchedConversation={dispatchMatchedConversation}
+        copiedParcelDetails={copiedParcelDetails}
+        booking={bookingPathao}
+        dispatching={dispatching}
+        bookingMeta={pathaoBookingMeta}
+        bookingError={pathaoBookingError}
+        labelPrinted={dispatchLabelPrinted}
+        isProviderConnected={isCourierProviderConnected}
+        getProviderEnv={getCourierProviderEnv}
+        onClose={() => {
+          if (dispatching || bookingPathao) return;
+          setDispatchTarget(null);
+          setPathaoBookingMeta(null);
+          setPathaoBookingError(null);
+          setDispatchLabelPrinted(false);
+        }}
+        onSelectCourier={(name) => {
+          setIsCustomCourier(false);
+          setCourierPartner(name);
+          setPathaoBookingMeta(null);
+          setPathaoBookingError(null);
+        }}
+        onSelectCustomCourier={() => {
+          setIsCustomCourier(true);
+          setPathaoBookingMeta(null);
+          setPathaoBookingError(null);
+          if (courierOptions.some((c) => c.toLowerCase() === courierPartner.trim().toLowerCase())) {
+            setCourierPartner('');
+          }
+        }}
+        onCustomCourierChange={setCourierPartner}
+        onTrackingNumberChange={setTrackingNumber}
+        onNotifyChatChange={setDispatchNotifyChat}
+        onCopyParcelDetails={handleCopyParcelDetails}
+        onCopyContact={(contact) => {
+          void navigator.clipboard?.writeText(contact);
+          onShowToast('Dispatcher contact copied.');
+        }}
+        onConnectProvider={(pid) => setQuickConnectProvider(pid)}
+        onBookCourier={(pid) => void handleBookCourier(pid)}
+        onPrintLabel={() => openDispatchPrintPreview('label')}
+        onPrintBill={() => openDispatchPrintPreview('slip')}
+        onManualShip={handleDispatchSubmit}
+        getCollectAmount={getCourierCollectAmount}
+      />
 
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label htmlFor="dispatch-courier-select" className="block font-medium text-[#475569]">
-                  Shipping Provider
-                </label>
-                <span className="text-[10px] text-[#2563EB]">
-                  Store Default: {defaultCourierName}
-                </span>
-              </div>
-              <select
-                id="dispatch-courier-select"
-                value={dropdownCourierValue}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setPathaoBookingMeta(null);
-                  setPathaoBookingError(null);
-                  if (val === '__custom__') {
-                    setIsCustomCourier(true);
-                    if (isKnownDropdownCourier) {
-                      setCourierPartner('');
-                    }
-                  } else {
-                    setIsCustomCourier(false);
-                    setCourierPartner(val);
-                  }
-                }}
-                className="w-full min-h-[42px] sm:min-h-[38px] px-3 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-[#0F172A] font-medium focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20 focus:border-[#2563EB]"
-              >
-                {defaultCourierName && (
-                  <optgroup label="Primary (Store Setup)">
-                    <option value={defaultCourierName}>
-                      {defaultCourierName}
-                      {defaultCourierName.toLowerCase().includes('pathao')
-                        ? isPathaoApiConfigured
-                          ? ` (API · ${store.pathaoEnv === 'live' ? 'Live' : 'Sandbox'})`
-                          : ' (Store Default · Manual)'
-                        : ' (Store Default · Manual)'}
-                    </option>
-                  </optgroup>
-                )}
-                <optgroup
-                  label={
-                    Array.isArray(store.enabledCouriers)
-                      ? 'Your Enabled Couriers'
-                      : 'Manual Couriers (create parcel & update ID manually)'
-                  }
-                >
-                  {secondaryCouriers.map((courier) => (
-                    <option key={courier.id} value={courier.name}>
-                      {courier.name}
-                      {courier.id === 'pathao' && isPathaoApiConfigured ? ' (API Ready)' : ' (Manual)'}
-                    </option>
-                  ))}
-                  <option value="__custom__">Other / Custom Courier...</option>
-                </optgroup>
-              </select>
-
-              {(isCustomCourier || dropdownCourierValue === '__custom__') && (
-                <input
-                  type="text"
-                  maxLength={80}
-                  value={courierPartner}
-                  onChange={(e) => setCourierPartner(e.target.value)}
-                  placeholder="Enter custom courier name"
-                  className="mt-2 w-full min-h-[42px] sm:min-h-[36px] px-3 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-[#0F172A]"
-                />
-              )}
-
-              {(() => {
-                const activeDispatchCourier = (
-                  isCustomCourier || dropdownCourierValue === '__custom__'
-                    ? courierPartner
-                    : dropdownCourierValue
-                ).trim();
-                const activeDispatcherContact = getCourierContact(store, activeDispatchCourier);
-                if (!activeDispatcherContact) return null;
-                return (
-                  <div className="mt-2 px-3 py-2 rounded-lg bg-[#F1F5F9] border border-[#E2E8F0] text-[11px] text-[#475569] space-y-0.5">
-                    <div className="font-medium text-[#475569]">
-                      {activeDispatchCourier ? `${activeDispatchCourier} Dispatch Contacts:` : 'Dispatcher / Hotline:'}
-                    </div>
-                    <div className="font-mono text-[#0F172A] whitespace-pre-wrap leading-relaxed">
-                      {activeDispatcherContact}
-                    </div>
-                  </div>
-                );
-              })()}
-            </div>
-
-            {isPathaoSelected && isPathaoApiConfigured ? (
-              <div className="p-3 rounded-lg bg-[#FEF2F2]/60 border border-[#FECACA] space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-[11px] font-semibold text-[#991B1B]">
-                    Pathao Parcel API Booking
-                  </div>
-                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-white border border-[#FECACA] text-[#B91C1C]">
-                    {isPathaoApiConfigured
-                      ? store.pathaoEnv === 'live'
-                        ? 'Live API'
-                        : 'Sandbox'
-                      : 'Sandbox Ready'}
-                  </span>
-                </div>
-                <p className="text-[11px] text-[#7F1D1D] leading-relaxed">
-                  {isPathaoApiConfigured && store.pathaoEnv === 'live'
-                    ? 'Create the shipping order directly in Pathao and auto-fill the waybill ID below.'
-                    : 'Create a Pathao shipping order directly (using Sandbox mode until Live keys are connected in Store Setup) and auto-fill the waybill ID below.'}
-                </p>
-                <button
-                  type="button"
-                  disabled={bookingPathao}
-                  onClick={() => void handleBookPathaoConsignment()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-[36px] px-3 py-1.5 rounded-lg bg-[#DC2626] text-white text-xs font-semibold hover:bg-[#B91C1C] disabled:opacity-50 transition-colors"
-                >
-                  <Truck className="w-3.5 h-3.5" />
-                  <span>
-                    {bookingPathao
-                      ? 'Creating Shipping Order...'
-                      : 'Create Shipping Order in Pathao'}
-                  </span>
-                </button>
-                {pathaoBookingError && (
-                  <p className="px-2.5 py-1.5 rounded-md bg-white border border-[#FECACA] text-[11px] text-[#B91C1C]">
-                    {pathaoBookingError}
-                  </p>
-                )}
-                {pathaoBookingMeta && (
-                  <div className="px-2.5 py-2 rounded-md bg-[#ECFDF5] border border-[#A7F3D0] text-[11px] text-[#065F46] space-y-0.5">
-                    <div className="flex items-center justify-between font-semibold">
-                      <span>Waybill Booked: {pathaoBookingMeta.consignmentId}</span>
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-[#A7F3D0]">
-                        {pathaoBookingMeta.isSandbox ? 'Sandbox' : 'Live'}
-                      </span>
-                    </div>
-                    <div className="text-[10px] opacity-90">
-                      Est. delivery fee: {formatMoney(pathaoBookingMeta.deliveryFee, store.currency)} · {pathaoBookingMeta.message}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-[11px] font-semibold text-[#0F172A]">
-                    Manual Shipping Process
-                  </div>
-                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-white border border-[#E2E8F0] text-[#475569]">
-                    Manual
-                  </span>
-                </div>
-                <ol className="text-[11px] text-[#475569] space-y-1 list-decimal list-inside leading-relaxed">
-                  <li>
-                    Create the parcel request directly with{' '}
-                    <span className="font-medium text-[#0F172A]">
-                      {courierPartner.trim() || 'your courier'}
-                    </span>
-                    .
-                  </li>
-                  <li>Paste the tracking / waybill ID below and click Mark Shipped.</li>
-                </ol>
-                {selectedCourierPreset && (
-                  <p className="text-[10px] text-[#64748B]">
-                    {selectedCourierPreset.subtitle}
-                    {isPathaoSelected && !isPathaoApiConfigured
-                      ? ' · API booking is optional and can be enabled anytime in Settings → Shipping.'
-                      : ''}
-                  </p>
-                )}
-                <button
-                  type="button"
-                  onClick={() => handleCopyParcelDetails(dispatchTarget)}
-                  className="w-full inline-flex items-center justify-center gap-1.5 min-h-[38px] sm:min-h-[34px] px-3 py-1.5 rounded-lg border border-[#CBD5E1] bg-white text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] transition-colors"
-                >
-                  {copiedParcelDetails ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-[#16A34A]" />
-                      <span>Copied Parcel Details</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5 text-[#475569]" />
-                      <span>Copy Parcel Details</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            )}
-
-            <div>
-              <label htmlFor="dispatch-tracking-input" className="block font-medium text-[#475569] mb-1">
-                Tracking / Waybill ID {isPathaoSelected ? '(auto-filled or manual)' : '(enter manually)'}
-              </label>
-              <input
-                id="dispatch-tracking-input"
-                type="text"
-                maxLength={120}
-                value={trackingNumber}
-                onChange={(e) => setTrackingNumber(e.target.value)}
-                placeholder={selectedCourierPreset?.trackingPlaceholder || 'e.g. TRK-123456'}
-                className="w-full min-h-[42px] sm:min-h-[36px] px-3 py-1.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] font-mono text-[#0F172A]"
-              />
-            </div>
-
-            <label
-              className={`flex items-start gap-2 px-3 py-2 rounded-lg border text-[11px] ${
-                dispatchMatchedConversation
-                  ? 'bg-[#F8FAFC] border-[#E2E8F0] text-[#334155] cursor-pointer'
-                  : 'bg-[#F8FAFC]/60 border-[#E2E8F0] text-[#94A3B8] cursor-not-allowed'
-              }`}
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(dispatchMatchedConversation) && dispatchNotifyChat}
-                disabled={!dispatchMatchedConversation}
-                onChange={(e) => setDispatchNotifyChat(e.target.checked)}
-                className="mt-0.5 rounded border-[#CBD5E1]"
-              />
-              <span>
-                {dispatchMatchedConversation ? (
-                  <>
-                    Send tracking / waybill ID to{' '}
-                    <span className="font-medium text-[#0F172A]">
-                      {dispatchMatchedConversation.customerName}
-                    </span>{' '}
-                    in {dispatchMatchedConversation.channel === 'whatsapp'
-                      ? 'WhatsApp'
-                      : dispatchMatchedConversation.channel === 'instagram'
-                        ? 'Instagram'
-                        : 'Messenger'}{' '}
-                    chat when marked shipped
-                  </>
-                ) : (
-                  'No linked customer chat found to send tracking ID'
-                )}
-              </span>
-            </label>
-          </>
-        )}
-      </ResponsiveSheet>
-
-      <ResponsiveSheet
-        open={Boolean(trackTarget)}
+      <OrderTrackingSheet
+        order={trackTarget}
+        loading={trackingLoading}
+        advancing={trackingAdvancing}
+        trackingInfo={trackingInfo}
         onClose={() => {
           setTrackTarget(null);
           setTrackingInfo(null);
         }}
-        title={trackTarget ? `Track Parcel · ${trackTarget.orderNumber}` : 'Track Parcel'}
-        subtitle={
-          trackTarget
-            ? `${trackTarget.courierPartner || 'Pathao Parcel'}${trackTarget.trackingNumber ? ` · ${trackTarget.trackingNumber}` : ''}`
-            : undefined
-        }
-        maxWidthClass="sm:max-w-md"
-        footer={
-          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-            {trackingInfo?.isSandbox && trackingInfo.status !== 'Delivered' ? (
-              <button
-                type="button"
-                disabled={trackingAdvancing}
-                onClick={() => void handleAdvanceTrackingSimulation()}
-                className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] disabled:opacity-50"
-              >
-                <PackageCheck className="w-3.5 h-3.5" />
-                <span>{trackingAdvancing ? 'Updating...' : 'Simulate Next Status'}</span>
-              </button>
-            ) : (
-              <div />
-            )}
-            <div className="flex items-center gap-2">
-              {trackTarget?.trackingNumber && (
-                <button
-                  type="button"
-                  disabled={trackingLoading}
-                  onClick={() => void openTrackingSheet(trackTarget)}
-                  className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-[36px] px-3 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-xs font-medium text-[#475569] hover:bg-[#F8FAFC]"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${trackingLoading ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setTrackTarget(null);
-                  setTrackingInfo(null);
-                }}
-                className="min-h-[40px] sm:min-h-[36px] px-4 py-1.5 rounded-lg bg-[#0F172A] text-white text-xs font-semibold"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        }
-      >
-        {trackingLoading && !trackingInfo ? (
-          <div className="py-8 text-center text-xs text-[#64748B]">
-            Fetching latest courier tracking timeline...
-          </div>
-        ) : trackingInfo ? (
-          <div className="space-y-4">
-            <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] flex items-center justify-between gap-3">
-              <div>
-                <div className="text-[10px] uppercase tracking-wider text-[#64748B] font-semibold">
-                  Current Status
-                </div>
-                <div className="text-sm font-bold text-[#0F172A] mt-0.5 flex items-center gap-2">
-                  <span>{trackingInfo.status}</span>
-                  {trackingInfo.isSandbox && (
-                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]">
-                      Sandbox
-                    </span>
-                  )}
-                </div>
-              </div>
-              {trackingInfo.trackingUrl && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(trackingInfo.trackingUrl).catch(() => undefined);
-                    onShowToast('Tracking link copied to clipboard.');
-                  }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#E2E8F0] bg-white text-[11px] font-medium text-[#334155] hover:bg-[#F1F5F9]"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>Copy Link</span>
-                </button>
-              )}
-            </div>
-
-            {trackingInfo.error && (
-              <div className="px-3 py-2 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[11px] text-[#B91C1C]">
-                {trackingInfo.error}
-              </div>
-            )}
-
-            <div className="relative pl-5 space-y-4">
-              <div className="absolute left-[7px] top-1.5 bottom-1.5 w-0.5 bg-[#E2E8F0]" />
-              {trackingInfo.timeline.map((event, idx) => {
-                const isLatest = idx === trackingInfo.timeline.length - 1;
-                return (
-                  <div key={`${event.status}-${idx}`} className="relative">
-                    <span
-                      className={`absolute -left-5 top-1 w-3.5 h-3.5 rounded-full border-2 ${
-                        isLatest
-                          ? 'bg-[#2563EB] border-[#DBEAFE]'
-                          : 'bg-[#16A34A] border-[#DCFCE7]'
-                      }`}
-                    />
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-[#0F172A]">{event.status}</span>
-                      <span className="text-[10px] font-mono text-[#64748B] shrink-0">
-                        {event.time}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#475569] mt-0.5 leading-relaxed">
-                      {event.description}
-                    </p>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ) : (
-          <div className="py-6 text-center text-xs text-[#64748B]">
-            No tracking details available yet for this order.
-          </div>
-        )}
-      </ResponsiveSheet>
+        onRefresh={(order) => void openTrackingSheet(order)}
+        onAdvanceSimulation={() => void handleAdvanceTrackingSimulation()}
+        onCopyTrackingLink={(url) => {
+          void navigator.clipboard?.writeText(url);
+          onShowToast('Tracking link copied to clipboard.');
+        }}
+        onPrintLabel={(order) => {
+          setPackingSlipMode('label');
+          setPackingSlipOrders([order]);
+        }}
+      />
 
       <ResponsiveSheet
         open={Boolean(cancelTarget)}
@@ -3558,8 +3715,128 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         orders={packingSlipOrders}
         products={products}
         store={store}
+        initialMode={packingSlipMode}
         onClose={() => setPackingSlipOrders([])}
       />
+
+      <CourierQuickConnectModal
+        open={Boolean(quickConnectProvider)}
+        providerId={quickConnectProvider}
+        storeId={storeId}
+        store={effectiveStore}
+        isDemo={isDemo}
+        onClose={() => setQuickConnectProvider(null)}
+        onConnected={(_summary, patch) => {
+          setLocalCourierPatch((prev) => ({ ...prev, ...patch }));
+          if (isDemo) onDemoUpdateStore?.(patch);
+        }}
+        onDisconnected={(_provider, patch) => {
+          setLocalCourierPatch((prev) => ({ ...prev, ...patch }));
+          if (isDemo) onDemoUpdateStore?.(patch);
+        }}
+        onShowToast={onShowToast}
+      />
+
+      {/* Flagged COD Call-First Guard Modal */}
+      <ResponsiveSheet
+        open={Boolean(codGuardOrder)}
+        onClose={() => setCodGuardOrder(null)}
+        title={codGuardOrder ? `Verify COD · ${codGuardOrder.orderNumber}` : 'Verify Flagged COD Order'}
+        subtitle={
+          codGuardOrder
+            ? `${codGuardOrder.customerName} · ${formatMoney(codGuardOrder.total, store.currency)}`
+            : undefined
+        }
+        maxWidthClass="sm:max-w-md"
+        footer={
+          codGuardOrder && (
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = codGuardOrder;
+                  setCodGuardOrder(null);
+                  openCancelDialog(target);
+                }}
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] text-xs font-semibold text-[#DC2626] hover:bg-[#FEE2E2]"
+              >
+                Cancel Order
+              </button>
+              <div className="flex flex-col-reverse sm:flex-row gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCodGuardOrder(null)}
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-xs font-medium text-[#475569]"
+                >
+                  Hold
+                </button>
+                <button
+                  type="button"
+                  disabled={confirmingCodOrderId === codGuardOrder.id}
+                  onClick={() => {
+                    const target = codGuardOrder;
+                    setCodGuardOrder(null);
+                    void handleConfirmCodOrder(target);
+                  }}
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-lg bg-[#16A34A] text-white text-xs font-semibold hover:bg-[#15803D] disabled:opacity-50"
+                >
+                  Confirmed by Phone — Confirm COD
+                </button>
+              </div>
+            </div>
+          )
+        }
+      >
+        {codGuardOrder && (() => {
+          const risk = getCodRiskForPhone(codRiskMap, codGuardOrder.customerPhone);
+          return (
+            <div className="space-y-3 text-xs">
+              <div className="p-3 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#D97706]" />
+                <div className="space-y-1">
+                  <div className="font-semibold">
+                    {risk?.badgeLabel || 'Prior COD cancellations detected on this phone number'}
+                  </div>
+                  <p className="text-[11px] text-[#78350F] leading-relaxed">
+                    Call the buyer first to confirm their delivery address and availability before deducting stock or handing the parcel to a courier.
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#64748B]">Buyer</span>
+                  <span className="font-semibold text-[#0F172A]">{codGuardOrder.customerName}</span>
+                </div>
+                {codGuardOrder.customerPhone && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#64748B]">Phone</span>
+                    <span className="font-mono font-semibold text-[#0F172A]">
+                      {codGuardOrder.customerPhone}
+                    </span>
+                  </div>
+                )}
+                {codGuardOrder.shippingAddress && (
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="text-[#64748B] shrink-0">Address</span>
+                    <span className="text-right text-[#334155]">{codGuardOrder.shippingAddress}</span>
+                  </div>
+                )}
+              </div>
+
+              {codGuardOrder.customerPhone && (
+                <a
+                  href={`tel:${codGuardOrder.customerPhone.replace(/[^+\d]/g, '')}`}
+                  className="w-full min-h-[44px] px-4 py-2 rounded-lg bg-[#0F172A] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#1E293B]"
+                >
+                  <Phone className="w-4 h-4 text-[#4ADE80]" />
+                  <span>Call {codGuardOrder.customerPhone}</span>
+                </a>
+              )}
+            </div>
+          );
+        })()}
+      </ResponsiveSheet>
     </div>
   );
 };

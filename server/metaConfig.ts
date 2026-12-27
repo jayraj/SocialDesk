@@ -34,12 +34,22 @@ export function clampMetaMessageText(
   return trimmed.slice(0, max - 1).trimEnd() + '…';
 }
 
+export function normalizeMetaRecipientId(recipientId?: string): string {
+  if (!recipientId) return '';
+  return recipientId.trim().replace(/^meta-(?:fb|ig):/i, '').trim();
+}
+
+export function isValidMetaRecipientId(recipientId?: string): boolean {
+  const clean = normalizeMetaRecipientId(recipientId);
+  return /^\d{5,32}$/.test(clean);
+}
+
 export function isSyntheticIgRecipientId(
   channel: 'facebook' | 'instagram',
   recipientId?: string
 ): boolean {
   if (channel !== 'instagram' || !recipientId) return false;
-  return /^ig_/i.test(recipientId.trim());
+  return /^ig_/i.test(normalizeMetaRecipientId(recipientId));
 }
 
 export type MetaErrorCategory =
@@ -86,6 +96,25 @@ export function translateMetaGraphError(
       userMessage: 'Private Reply already sent to this comment.',
       actionHint:
         'Meta allows only 1 Private Reply DM per comment. Reply publicly on the comment or wait for the customer to message your Page.',
+      needsReconnect: false,
+      retryable: false,
+      rawMessage,
+    };
+  }
+
+  if (
+    code === 10903 ||
+    subcode === 1893049 ||
+    lower.includes('cant reply to this activity') ||
+    lower.includes("can't reply to this activity")
+  ) {
+    return {
+      code: code ?? 10903,
+      subcode: subcode ?? 1893049,
+      category: 'window_closed',
+      userMessage: 'Facebook blocked sending a Private Reply DM to this comment.',
+      actionHint:
+        'This happens if the comment does not accept Private Replies, the commenter restricts Page messages, or (in Development Mode) the commenter is not a Tester on your Meta App. Reply publicly under the comment instead.',
       needsReconnect: false,
       retryable: false,
       rawMessage,
@@ -242,6 +271,23 @@ export function translateMetaGraphError(
       userMessage: 'Meta could not fetch or process the attached image URL.',
       actionHint:
         'Use a public HTTPS JPG/PNG image (Cloudinary CDN recommended rather than local disk uploads).',
+      needsReconnect: false,
+      retryable: false,
+      rawMessage,
+    };
+  }
+
+  if (
+    lower.includes('recipient[id]') ||
+    lower.includes('must be a valid id string')
+  ) {
+    return {
+      code: code ?? 100,
+      subcode,
+      category: 'invalid_request',
+      userMessage: 'This contact does not have a valid numeric Meta messaging ID.',
+      actionHint:
+        'Ask the customer to send a direct message to your Page first, or reply publicly under their comment.',
       needsReconnect: false,
       retryable: false,
       rawMessage,

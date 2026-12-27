@@ -3,10 +3,12 @@ export interface CourierPartnerPreset {
   name: string;
   subtitle: string;
   integrationMode: 'api' | 'manual';
+  connectKind: 'pathao_guided' | 'token_1step' | 'manual';
   defaultPhone?: string;
   trackingPlaceholder: string;
   portalLabel?: string;
   portalUrl?: string;
+  apiGuideLabel?: string;
   trackingUrlHint?: string;
   setupSteps: string[];
 }
@@ -17,13 +19,15 @@ export const COURIER_PRESETS: CourierPartnerPreset[] = [
     name: 'Pathao Parcel',
     subtitle: 'Fast 24h Valley & express intra-city courier',
     integrationMode: 'api',
+    connectKind: 'pathao_guided',
     trackingPlaceholder: 'e.g. PTH-992814',
-    portalLabel: 'Pathao Merchant Portal',
+    portalLabel: 'Open Pathao Developer Portal',
     portalUrl: 'https://merchant.pathao.com',
+    apiGuideLabel: 'Developer API → API Key & Refresh Token',
     trackingUrlHint: 'https://pathao.com/track?consignment=<ID>',
     setupSteps: [
-      'Activate Sandbox instantly to test one-click consignment booking & tracking.',
-      'For Live mode, enter your Client ID, Secret, Email, Password, and Pickup Store.',
+      'Click Connect and paste your Pathao API Key and Refresh Token (or use email & password login).',
+      'Your pickup store is detected automatically after verification.',
       'Orders booked in Dispatch auto-fill the waybill ID and notify customers in chat.',
     ],
   },
@@ -31,30 +35,34 @@ export const COURIER_PRESETS: CourierPartnerPreset[] = [
     id: 'ncm',
     name: 'Nepal Can Move (NCM)',
     subtitle: 'Nationwide branch network & outside valley parcel delivery',
-    integrationMode: 'manual',
+    integrationMode: 'api',
+    connectKind: 'token_1step',
     trackingPlaceholder: 'e.g. NCM-884210',
-    portalLabel: 'NCM Merchant Portal',
+    portalLabel: 'Open NCM Merchant Portal',
     portalUrl: 'https://portal.nepalcanmove.com',
-    trackingUrlHint: 'Share the NCM tracking/branch ID in Dispatch.',
+    apiGuideLabel: 'Profile → API Token (single token)',
+    trackingUrlHint: 'https://portal.nepalcanmove.com/order/track?id=<ID>',
     setupSteps: [
-      'Open an order and click Dispatch → Copy Parcel Details.',
-      'Create the shipment in your NCM Merchant Portal and copy the tracking ID.',
-      'Paste the tracking ID in Dispatch and click Mark Shipped to notify the buyer.',
+      'Open your NCM Merchant Portal and copy your API Token.',
+      'Click Connect, paste the token, and pick your assigned branch if you have more than one.',
+      'Book parcels straight from Dispatch or keep manual tracking anytime.',
     ],
   },
   {
     id: 'upaya',
     name: 'Upaya',
     subtitle: 'On-demand 2-wheeler & 4-wheeler cargo delivery',
-    integrationMode: 'manual',
+    integrationMode: 'api',
+    connectKind: 'token_1step',
     trackingPlaceholder: 'e.g. UPY-77123',
-    portalLabel: 'Upaya City Cargo',
-    portalUrl: 'https://upaya.com.np',
-    trackingUrlHint: 'Paste the Upaya booking or trip ID in Dispatch.',
+    portalLabel: 'Open Upaya Merchant Portal',
+    portalUrl: 'https://delivery.upaya.com.np',
+    apiGuideLabel: 'Profile → API Key (single key)',
+    trackingUrlHint: 'https://delivery.upaya.com.np/track/<ID>',
     setupSteps: [
-      'Copy recipient phone, address, and COD amount from the Dispatch screen.',
-      'Book a rider or cargo vehicle inside the Upaya app or portal.',
-      'Enter the trip/waybill ID and click Mark Shipped to send details to chat.',
+      'Open your Upaya Merchant Portal and copy your API Key.',
+      'Click Connect and paste the key once — it stays encrypted on our server.',
+      'Dispatch orders in one click or fall back to manual booking whenever needed.',
     ],
   },
   {
@@ -62,6 +70,7 @@ export const COURIER_PRESETS: CourierPartnerPreset[] = [
     name: 'City Express',
     subtitle: 'Bulk & courier transport across major hubs',
     integrationMode: 'manual',
+    connectKind: 'manual',
     trackingPlaceholder: 'e.g. CEX-55412',
     portalLabel: 'City Express Portal',
     trackingUrlHint: 'Enter the City Express consignment slip number.',
@@ -76,6 +85,7 @@ export const COURIER_PRESETS: CourierPartnerPreset[] = [
     name: 'Shiprocket',
     subtitle: 'Multi-courier automated shipping aggregator',
     integrationMode: 'manual',
+    connectKind: 'manual',
     trackingPlaceholder: 'e.g. SR-332910',
     portalLabel: 'Shiprocket Panel',
     portalUrl: 'https://app.shiprocket.in',
@@ -91,6 +101,7 @@ export const COURIER_PRESETS: CourierPartnerPreset[] = [
     name: 'Self Delivery',
     subtitle: 'In-house staff or shop rider pickup & direct drop-off',
     integrationMode: 'manual',
+    connectKind: 'manual',
     trackingPlaceholder: 'e.g. Rider Slip / Self',
     setupSteps: [
       'Assign your in-house rider or pickup staff using the hotline below.',
@@ -101,3 +112,16 @@ export const COURIER_PRESETS: CourierPartnerPreset[] = [
 ];
 
 export const COURIER_PRESET_NAMES = COURIER_PRESETS.map((c) => c.name);
+
+export function getCourierPresetByName(name: string): CourierPartnerPreset | undefined {
+  const lower = name.trim().toLowerCase();
+  return COURIER_PRESETS.find((c) => c.name.toLowerCase() === lower || c.id === lower);
+}
+
+export function getCourierProviderIdByName(name: string): 'pathao' | 'ncm' | 'upaya' | null {
+  const lower = name.trim().toLowerCase();
+  if (lower.includes('pathao')) return 'pathao';
+  if (lower.includes('ncm') || lower.includes('nepal can move')) return 'ncm';
+  if (lower.includes('upaya')) return 'upaya';
+  return null;
+}

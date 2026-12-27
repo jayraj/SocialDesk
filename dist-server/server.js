@@ -1,6 +1,6 @@
 // server.ts
 import "dotenv/config";
-import crypto5 from "crypto";
+import crypto6 from "crypto";
 import dns from "dns/promises";
 import net from "net";
 import cookieParser from "cookie-parser";
@@ -153,9 +153,17 @@ function clampMetaMessageText(text, channel, kind = "dm") {
   if (trimmed.length <= max) return trimmed;
   return trimmed.slice(0, max - 1).trimEnd() + "\u2026";
 }
+function normalizeMetaRecipientId(recipientId) {
+  if (!recipientId) return "";
+  return recipientId.trim().replace(/^meta-(?:fb|ig):/i, "").trim();
+}
+function isValidMetaRecipientId(recipientId) {
+  const clean = normalizeMetaRecipientId(recipientId);
+  return /^\d{5,32}$/.test(clean);
+}
 function isSyntheticIgRecipientId(channel, recipientId) {
   if (channel !== "instagram" || !recipientId) return false;
-  return /^ig_/i.test(recipientId.trim());
+  return /^ig_/i.test(normalizeMetaRecipientId(recipientId));
 }
 function translateMetaGraphError(input, fallbackMessage = "Meta Graph API rejected this request.") {
   const code = typeof input.code === "number" ? input.code : null;
@@ -169,6 +177,18 @@ function translateMetaGraphError(input, fallbackMessage = "Meta Graph API reject
       category: "already_replied",
       userMessage: "Private Reply already sent to this comment.",
       actionHint: "Meta allows only 1 Private Reply DM per comment. Reply publicly on the comment or wait for the customer to message your Page.",
+      needsReconnect: false,
+      retryable: false,
+      rawMessage
+    };
+  }
+  if (code === 10903 || subcode === 1893049 || lower.includes("cant reply to this activity") || lower.includes("can't reply to this activity")) {
+    return {
+      code: code ?? 10903,
+      subcode: subcode ?? 1893049,
+      category: "window_closed",
+      userMessage: "Facebook blocked sending a Private Reply DM to this comment.",
+      actionHint: "This happens if the comment does not accept Private Replies, the commenter restricts Page messages, or (in Development Mode) the commenter is not a Tester on your Meta App. Reply publicly under the comment instead.",
       needsReconnect: false,
       retryable: false,
       rawMessage
@@ -277,6 +297,18 @@ function translateMetaGraphError(input, fallbackMessage = "Meta Graph API reject
       category: "media_error",
       userMessage: "Meta could not fetch or process the attached image URL.",
       actionHint: "Use a public HTTPS JPG/PNG image (Cloudinary CDN recommended rather than local disk uploads).",
+      needsReconnect: false,
+      retryable: false,
+      rawMessage
+    };
+  }
+  if (lower.includes("recipient[id]") || lower.includes("must be a valid id string")) {
+    return {
+      code: code ?? 100,
+      subcode,
+      category: "invalid_request",
+      userMessage: "This contact does not have a valid numeric Meta messaging ID.",
+      actionHint: "Ask the customer to send a direct message to your Page first, or reply publicly under their comment.",
       needsReconnect: false,
       retryable: false,
       rawMessage
@@ -1735,10 +1767,28 @@ function pollOrConsumeOAuthExchange(incomingState, uid, storeId, exchangeSecret,
   const entry = pendingStates.get(incomingState);
   const cb = pendingCallbacks.get(incomingState);
   const now = Date.now();
+  const matchesExchangeSecret = (expectedHash) => {
+    if (!exchangeSecret || !expectedHash) return false;
+    const expectedBuf = Buffer.from(expectedHash, "utf8");
+    const actualBuf = Buffer.from(sha256Hex(exchangeSecret), "utf8");
+    return expectedBuf.length === actualBuf.length && crypto2.timingSafeEqual(expectedBuf, actualBuf);
+  };
   if (!entry) {
-    if (cb && cb.completed && cb.expiresAt > now && cb.uid === uid && cb.storeId === storeId) {
-      pendingCallbacks.delete(incomingState);
-      return { status: "already_completed", flow: cb.flow };
+    if (cb && cb.expiresAt > now && cb.uid === uid && cb.storeId === storeId) {
+      if (cb.exchangeSecretHash && !matchesExchangeSecret(cb.exchangeSecretHash)) {
+        return { status: "invalid" };
+      }
+      if (cb.inProgress) {
+        return { status: "pending", flow: cb.flow };
+      }
+      if (cb.completed) {
+        pendingCallbacks.delete(incomingState);
+        return { status: "already_completed", flow: cb.flow };
+      }
+      if (cb.error) {
+        pendingCallbacks.delete(incomingState);
+        return { status: "error", flow: cb.flow, error: cb.error };
+      }
     }
     return { status: "invalid" };
   }
@@ -1750,13 +1800,7 @@ function pollOrConsumeOAuthExchange(incomingState, uid, storeId, exchangeSecret,
   if (entry.uid !== uid || entry.storeId !== storeId) {
     return { status: "invalid" };
   }
-  if (!exchangeSecret) {
-    return { status: "invalid" };
-  }
-  const expectedBuf = Buffer.from(entry.exchangeSecretHash, "utf8");
-  const actualBuf = Buffer.from(sha256Hex(exchangeSecret), "utf8");
-  const secretValid = expectedBuf.length === actualBuf.length && crypto2.timingSafeEqual(expectedBuf, actualBuf);
-  if (!secretValid) {
+  if (!matchesExchangeSecret(entry.exchangeSecretHash)) {
     return { status: "invalid" };
   }
   const code = (directCode ?? cb?.code ?? "").trim();
@@ -1781,7 +1825,13 @@ function consumeOAuthState(incomingState, cookieNonce) {
   const expectedBuf = Buffer.from(entry.nonceHash, "utf8");
   const actualBuf = Buffer.from(sha256Hex(cookieNonce), "utf8");
   const valid = expectedBuf.length === actualBuf.length && crypto2.timingSafeEqual(expectedBuf, actualBuf);
-  return valid ? { valid: true, uid: entry.uid, storeId: entry.storeId, flow: entry.flow } : { valid: false };
+  return valid ? {
+    valid: true,
+    uid: entry.uid,
+    storeId: entry.storeId,
+    flow: entry.flow,
+    exchangeSecretHash: entry.exchangeSecretHash
+  } : { valid: false };
 }
 function saveOAuthSession(sessionId, entry) {
   const now = Date.now();
@@ -2493,10 +2543,30 @@ function registerMediaAndQrRoutes(app, deps) {
   });
 }
 
+// server/courierAdapters.ts
+import crypto4 from "crypto";
+
 // server/pathaoCourier.ts
 import crypto3 from "crypto";
 var PATHAO_SANDBOX_BASE = "https://courier-api-sandbox.pathao.com";
 var PATHAO_LIVE_BASE = "https://api-hermes.pathao.com";
+var PATHAO_SANDBOX_TIMEOUT_MS = 35e3;
+var PATHAO_LIVE_TIMEOUT_MS = 15e3;
+function getPathaoTimeoutMs(envOrUrl) {
+  if (envOrUrl === "live") return PATHAO_LIVE_TIMEOUT_MS;
+  if (envOrUrl === "sandbox") return PATHAO_SANDBOX_TIMEOUT_MS;
+  return envOrUrl.startsWith(PATHAO_SANDBOX_BASE) ? PATHAO_SANDBOX_TIMEOUT_MS : PATHAO_LIVE_TIMEOUT_MS;
+}
+function isTimeoutError(err) {
+  if (!(err instanceof Error)) return false;
+  return err.name === "TimeoutError" || err.name === "AbortError" || /aborted due to timeout|timed? ?out/i.test(err.message);
+}
+function formatPathaoError(err, env, fallback) {
+  if (isTimeoutError(err)) {
+    return env === "sandbox" ? "Pathao Sandbox API took too long to respond. Please try again in a moment, or switch to local demo mode." : "Pathao Live API timed out. Please try again in a moment.";
+  }
+  return err instanceof Error && err.message ? err.message : fallback;
+}
 var PATHAO_SIMULATION_STAGES = [
   "Pickup Pending",
   "Rider Assigned",
@@ -2511,16 +2581,53 @@ var pathaoSimulatedOrders = globalStore2.__pathaoSimulatedOrders ??= /* @__PURE_
 function getSealingKey() {
   return getServerSealingKey();
 }
+function normalizePathaoToken(raw) {
+  if (!raw) return "";
+  let cleaned = raw.trim();
+  if (cleaned.startsWith('"') && cleaned.endsWith('"') || cleaned.startsWith("'") && cleaned.endsWith("'")) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  cleaned = cleaned.replace(/^bearer\s+/i, "").trim();
+  return cleaned.slice(0, 4e3);
+}
+function hasPathaoDirectToken(cfg) {
+  return Boolean(normalizePathaoToken(cfg?.accessToken) || normalizePathaoToken(cfg?.refreshToken));
+}
+function hasPathaoOAuthCreds(cfg) {
+  return Boolean(
+    cfg?.clientId && cfg.clientId !== "sandbox-merchant-client" && cfg?.clientSecret && cfg.clientSecret !== "sandbox-client-secret" && cfg?.password
+  );
+}
+function hasPathaoRefreshCreds(cfg) {
+  return Boolean(
+    normalizePathaoToken(cfg?.refreshToken) && !normalizePathaoToken(cfg?.refreshToken).startsWith("sandbox-") && cfg?.clientId && cfg.clientId !== "sandbox-merchant-client" && cfg?.clientSecret && cfg.clientSecret !== "sandbox-client-secret"
+  );
+}
+function shouldUseRealPathaoApi(cfg) {
+  if (!cfg) return false;
+  if (cfg.env === "live") return true;
+  const at = normalizePathaoToken(cfg.accessToken);
+  const rt = normalizePathaoToken(cfg.refreshToken);
+  if (at && !at.startsWith("sandbox-")) return true;
+  if (rt && !rt.startsWith("sandbox-")) return true;
+  return hasPathaoOAuthCreds(cfg);
+}
 function sealConnectedPathao(cfg) {
-  if (!cfg?.clientId || !cfg?.clientSecret) return "";
+  const hasOAuth = Boolean(cfg?.clientId && cfg?.clientSecret);
+  const hasToken = hasPathaoDirectToken(cfg);
+  if (!hasOAuth && !hasToken) return "";
   const key = getSealingKey();
   if (!key) return "";
+  const authMode = cfg.authMode === "token" || !hasOAuth && hasToken ? "token" : "oauth";
   const payload = JSON.stringify({
     env: cfg.env === "live" ? "live" : "sandbox",
+    authMode,
     clientId: (cfg.clientId || "").trim().slice(0, 80),
     clientSecret: (cfg.clientSecret || "").trim(),
     username: (cfg.username || "").trim().slice(0, 160),
     password: (cfg.password || "").trim(),
+    accessToken: normalizePathaoToken(cfg.accessToken),
+    refreshToken: normalizePathaoToken(cfg.refreshToken),
     pathaoStoreId: (cfg.pathaoStoreId || "").trim().slice(0, 80)
   });
   const iv = crypto3.randomBytes(12);
@@ -2545,27 +2652,50 @@ function unsealConnectedPathao(sealed) {
     decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
     const parsed = JSON.parse(plaintext);
-    if (!parsed?.clientId || !parsed?.clientSecret) return null;
+    const accessToken = String(parsed?.accessToken || "").trim().slice(0, 4e3);
+    const refreshToken = String(parsed?.refreshToken || "").trim().slice(0, 4e3);
+    const clientId = String(parsed?.clientId || "").trim().slice(0, 80);
+    const clientSecret = String(parsed?.clientSecret || "").trim();
+    const hasOAuth = Boolean(clientId && clientSecret);
+    const hasToken = Boolean(accessToken || refreshToken);
+    if (!hasOAuth && !hasToken) return null;
+    const authMode = parsed.authMode === "token" || !hasOAuth && hasToken ? "token" : "oauth";
     return {
       env: parsed.env === "live" ? "live" : "sandbox",
-      clientId: String(parsed.clientId).trim().slice(0, 80),
-      clientSecret: String(parsed.clientSecret).trim(),
+      authMode,
+      clientId,
+      clientSecret,
       username: String(parsed.username || "").trim().slice(0, 160),
       password: String(parsed.password || "").trim(),
-      pathaoStoreId: String(parsed.pathaoStoreId || "").trim().slice(0, 80)
+      accessToken: accessToken || void 0,
+      refreshToken: refreshToken || void 0,
+      pathaoStoreId: String(parsed.pathaoStoreId || "").trim().slice(0, 80),
+      cachedToken: accessToken || void 0
     };
   } catch {
     return null;
   }
 }
 function bindStorePathao(storeId, cfg) {
+  const accessToken = normalizePathaoToken(cfg.accessToken);
+  const refreshToken = normalizePathaoToken(cfg.refreshToken);
+  const cachedToken = normalizePathaoToken(cfg.cachedToken) || accessToken;
+  const clientId = (cfg.clientId || "").trim().slice(0, 80);
+  const clientSecret = (cfg.clientSecret || "").trim();
+  const hasOAuth = Boolean(clientId && clientSecret);
+  const authMode = cfg.authMode === "token" || !hasOAuth && (accessToken || refreshToken) ? "token" : "oauth";
   pathaoConfigsByStore.set(storeId, {
     env: cfg.env === "live" ? "live" : "sandbox",
-    clientId: (cfg.clientId || "").trim().slice(0, 80),
-    clientSecret: (cfg.clientSecret || "").trim(),
+    authMode,
+    clientId,
+    clientSecret,
     username: (cfg.username || "").trim().slice(0, 160),
     password: (cfg.password || "").trim(),
-    pathaoStoreId: (cfg.pathaoStoreId || "").trim().slice(0, 80)
+    accessToken: accessToken || void 0,
+    refreshToken: refreshToken || void 0,
+    pathaoStoreId: (cfg.pathaoStoreId || "").trim().slice(0, 80),
+    cachedToken: cachedToken || void 0,
+    tokenExpiresAt: cfg.tokenExpiresAt
   });
 }
 function unbindStorePathao(storeId) {
@@ -2575,50 +2705,137 @@ function getStorePathao(storeId) {
   if (!storeId) return null;
   return pathaoConfigsByStore.get(storeId) ?? null;
 }
-async function getPathaoAccessToken(storeId) {
+async function getPathaoAccessToken(storeId, options) {
   const config = getStorePathao(storeId);
-  if (!config || !config.clientId || !config.clientSecret) {
+  if (!config) {
     return { token: null, error: "Pathao credentials are not configured." };
   }
-  if (config.cachedToken && config.tokenExpiresAt && config.tokenExpiresAt > Date.now() + 6e4) {
-    return { token: config.cachedToken };
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const isExpired = Boolean(config.tokenExpiresAt && config.tokenExpiresAt <= Date.now() + 6e4);
+  if (!forceRefresh && !isExpired) {
+    if (config.cachedToken) return { token: config.cachedToken };
+    if (config.accessToken) return { token: config.accessToken };
   }
   const baseUrl = config.env === "live" ? PATHAO_LIVE_BASE : PATHAO_SANDBOX_BASE;
-  try {
-    const res = await fetch(`${baseUrl}/aladdin/api/v1/issue-token`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json"
-      },
-      body: JSON.stringify({
-        client_id: config.clientId,
-        client_secret: config.clientSecret,
-        username: config.username,
-        password: config.password,
-        grant_type: "password"
-      })
-    });
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
+  if (hasPathaoRefreshCreds(config)) {
+    try {
+      const res = await fetch(`${baseUrl}/aladdin/api/v1/issue-token`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        signal: AbortSignal.timeout(getPathaoTimeoutMs(config.env)),
+        body: JSON.stringify({
+          client_id: config.clientId,
+          client_secret: config.clientSecret,
+          refresh_token: config.refreshToken,
+          grant_type: "refresh_token"
+        })
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data.access_token) {
+          config.cachedToken = data.access_token;
+          config.accessToken = data.access_token;
+          if (data.refresh_token) config.refreshToken = data.refresh_token;
+          config.tokenExpiresAt = Date.now() + (data.expires_in || 3600) * 1e3;
+          return { token: data.access_token, refreshed: true };
+        }
+      } else if (!config.username || !config.password) {
+        const errBody = await res.json().catch(() => ({}));
+        return {
+          token: null,
+          error: errBody?.message || `Pathao refresh token failed (${res.status}). Paste a fresh API Key and Refresh Token.`
+        };
+      }
+    } catch (err) {
+      if (!config.username || !config.password) {
+        return {
+          token: null,
+          error: formatPathaoError(err, config.env, "Unable to reach Pathao token refresh API.")
+        };
+      }
+    }
+  }
+  if (config.clientId && config.clientId !== "sandbox-merchant-client" && config.clientSecret && config.clientSecret !== "sandbox-client-secret" && config.username && config.password) {
+    try {
+      const res = await fetch(`${baseUrl}/aladdin/api/v1/issue-token`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        signal: AbortSignal.timeout(getPathaoTimeoutMs(config.env)),
+        body: JSON.stringify({
+          client_id: config.clientId,
+          client_secret: config.clientSecret,
+          username: config.username,
+          password: config.password,
+          grant_type: "password"
+        })
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        return {
+          token: null,
+          error: errBody?.message || `Pathao token request failed (${res.status}).`
+        };
+      }
+      const data = await res.json();
+      if (data.access_token) {
+        config.cachedToken = data.access_token;
+        config.accessToken = data.access_token;
+        if (data.refresh_token) config.refreshToken = data.refresh_token;
+        config.tokenExpiresAt = Date.now() + (data.expires_in || 3600) * 1e3;
+        return { token: data.access_token, refreshed: true };
+      }
+      return { token: null, error: "Pathao did not return an access token." };
+    } catch (err) {
       return {
         token: null,
-        error: errBody?.message || `Pathao token request failed (${res.status}).`
+        error: formatPathaoError(err, config.env, "Unable to reach Pathao API.")
       };
     }
-    const data = await res.json();
-    if (data.access_token) {
-      config.cachedToken = data.access_token;
-      config.tokenExpiresAt = Date.now() + (data.expires_in || 3600) * 1e3;
-      return { token: data.access_token };
-    }
-    return { token: null, error: "Pathao did not return an access token." };
-  } catch (err) {
+  }
+  if (forceRefresh) {
     return {
       token: null,
-      error: err instanceof Error ? err.message : "Unable to reach Pathao API."
+      error: "Your Pathao API Key was rejected or expired. Paste a fresh API Key, or add Client ID & Secret for automatic refresh."
     };
   }
+  if (config.accessToken) {
+    return { token: config.accessToken };
+  }
+  return {
+    token: null,
+    error: "Pathao API Key (or Client ID, Client Secret & Refresh Token) is required."
+  };
+}
+async function pathaoAuthorizedFetch(storeId, url, init = {}) {
+  const firstToken = await getPathaoAccessToken(storeId);
+  if (!firstToken.token) {
+    return { res: null, error: firstToken.error || "Could not authenticate with Pathao API." };
+  }
+  const doRequest = (token) => fetch(url, {
+    ...init,
+    signal: init.signal ?? AbortSignal.timeout(getPathaoTimeoutMs(url)),
+    headers: {
+      Accept: "application/json",
+      ...init.headers,
+      Authorization: `Bearer ${token}`
+    }
+  });
+  let res = await doRequest(firstToken.token);
+  if (res.status === 401) {
+    const refreshed = await getPathaoAccessToken(storeId, { forceRefresh: true });
+    if (refreshed.token) {
+      res = await doRequest(refreshed.token);
+    } else if (refreshed.error) {
+      return { res, error: refreshed.error };
+    }
+  }
+  return { res };
 }
 async function bookConsignmentWithPathao(params) {
   const {
@@ -2636,45 +2853,44 @@ async function bookConsignmentWithPathao(params) {
   const config = getStorePathao(storeId);
   const isLive = config?.env === "live";
   if (isLive && config) {
-    const tokenResult = await getPathaoAccessToken(storeId);
-    if (!tokenResult.token) {
-      return {
-        success: false,
-        consignmentId: "",
-        trackingNumber: "",
-        deliveryFee: 0,
-        orderStatus: "Error",
-        trackingUrl: "",
-        isSandbox: false,
-        message: "",
-        error: tokenResult.error || "Could not authenticate with Pathao Live API. Check credentials."
-      };
-    }
     try {
-      const res = await fetch(`${PATHAO_LIVE_BASE}/aladdin/api/v1/orders`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          Authorization: `Bearer ${tokenResult.token}`
-        },
-        body: JSON.stringify({
-          store_id: Number(config.pathaoStoreId) || 1,
-          merchant_order_id: orderNumber,
-          recipient_name: recipientName.trim().slice(0, 100),
-          recipient_phone: recipientPhone.trim().slice(0, 32),
-          recipient_address: recipientAddress.trim().slice(0, 220),
-          recipient_city: 1,
-          recipient_zone: deliveryZone === "outside_valley" ? 2 : 1,
-          delivery_type: 48,
-          item_type: 2,
-          special_instruction: (specialInstruction || "Please call customer before delivery").slice(0, 200),
-          item_quantity: Math.max(1, Math.round(Number(itemQuantity) || 1)),
-          item_weight: 0.5,
-          amount_to_collect: Math.max(0, Math.round(amountToCollect)),
-          item_description: (itemDescription || "Social Shop Order").slice(0, 200)
-        })
-      });
+      const { res, error: authErr } = await pathaoAuthorizedFetch(
+        storeId,
+        `${PATHAO_LIVE_BASE}/aladdin/api/v1/orders`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            store_id: Number(config.pathaoStoreId) || 1,
+            merchant_order_id: orderNumber,
+            recipient_name: recipientName.trim().slice(0, 100),
+            recipient_phone: recipientPhone.trim().slice(0, 32),
+            recipient_address: recipientAddress.trim().slice(0, 220),
+            recipient_city: 1,
+            recipient_zone: deliveryZone === "outside_valley" ? 2 : 1,
+            delivery_type: 48,
+            item_type: 2,
+            special_instruction: (specialInstruction || "Please call customer before delivery").slice(0, 200),
+            item_quantity: Math.max(1, Math.round(Number(itemQuantity) || 1)),
+            item_weight: 0.5,
+            amount_to_collect: Math.max(0, Math.round(amountToCollect)),
+            item_description: (itemDescription || "Social Shop Order").slice(0, 200)
+          })
+        }
+      );
+      if (!res) {
+        return {
+          success: false,
+          consignmentId: "",
+          trackingNumber: "",
+          deliveryFee: 0,
+          orderStatus: "Error",
+          trackingUrl: "",
+          isSandbox: false,
+          message: "",
+          error: authErr || "Could not authenticate with Pathao Live API. Check credentials."
+        };
+      }
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
         return {
@@ -2723,21 +2939,18 @@ async function bookConsignmentWithPathao(params) {
         trackingUrl: "",
         isSandbox: false,
         message: "",
-        error: err instanceof Error ? err.message : "Failed to connect to Pathao Live API."
+        error: formatPathaoError(err, "live", "Failed to connect to Pathao Live API.")
       };
     }
   }
-  if (config && config.clientId && config.clientId !== "sandbox-merchant-client" && config.password) {
-    const tokenResult = await getPathaoAccessToken(storeId);
-    if (tokenResult.token) {
-      try {
-        const res = await fetch(`${PATHAO_SANDBOX_BASE}/aladdin/api/v1/orders`, {
+  if (shouldUseRealPathaoApi(config) && config) {
+    try {
+      const { res } = await pathaoAuthorizedFetch(
+        storeId,
+        `${PATHAO_SANDBOX_BASE}/aladdin/api/v1/orders`,
+        {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            Authorization: `Bearer ${tokenResult.token}`
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             store_id: Number(config.pathaoStoreId) || 1,
             merchant_order_id: orderNumber,
@@ -2754,25 +2967,25 @@ async function bookConsignmentWithPathao(params) {
             amount_to_collect: Math.max(0, Math.round(amountToCollect)),
             item_description: (itemDescription || "Social Shop Order").slice(0, 200)
           })
-        });
-        if (res.ok) {
-          const body = await res.json();
-          if (body.data?.consignment_id) {
-            const cid = body.data.consignment_id;
-            return {
-              success: true,
-              consignmentId: cid,
-              trackingNumber: cid,
-              deliveryFee: Number(body.data.delivery_fee) || (deliveryZone === "outside_valley" ? 150 : 100),
-              orderStatus: "Pickup Pending",
-              trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(cid)}`,
-              isSandbox: true,
-              message: "Consignment booked via Pathao Sandbox Merchant API."
-            };
-          }
         }
-      } catch {
+      );
+      if (res?.ok) {
+        const body = await res.json();
+        if (body.data?.consignment_id) {
+          const cid = body.data.consignment_id;
+          return {
+            success: true,
+            consignmentId: cid,
+            trackingNumber: cid,
+            deliveryFee: Number(body.data.delivery_fee) || (deliveryZone === "outside_valley" ? 150 : 100),
+            orderStatus: "Pickup Pending",
+            trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(cid)}`,
+            isSandbox: true,
+            message: "Consignment booked via Pathao Sandbox Merchant API."
+          };
+        }
       }
+    } catch {
     }
   }
   const randomSuffix = Math.floor(1e5 + Math.random() * 9e5);
@@ -2814,52 +3027,44 @@ async function getPathaoConsignmentTracking(storeId, consignmentId, orderNumber 
   const config = getStorePathao(storeId);
   const isSimulated = consignmentId.startsWith("PTH-SBX-") || pathaoSimulatedOrders.has(consignmentId);
   if (config?.env === "live" && !isSimulated) {
-    const tokenResult = await getPathaoAccessToken(storeId);
-    if (tokenResult.token) {
-      try {
-        const res = await fetch(
-          `${PATHAO_LIVE_BASE}/aladdin/api/v1/orders/${encodeURIComponent(consignmentId)}/info`,
-          {
-            method: "GET",
-            headers: {
-              Accept: "application/json",
-              Authorization: `Bearer ${tokenResult.token}`
-            }
-          }
-        );
-        if (res.ok) {
-          const body = await res.json();
-          const status = body.data?.order_status || "In Transit";
-          return {
-            consignmentId: body.data?.consignment_id || consignmentId,
-            orderNumber: body.data?.merchant_order_id || orderNumber,
-            courier: "Pathao Parcel",
-            status,
-            deliveryFee: Number(body.data?.delivery_fee) || 0,
-            trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(consignmentId)}`,
-            isSandbox: false,
-            timeline: [
-              {
-                status,
-                time: body.data?.updated_at ? formatEventTime(Date.parse(body.data.updated_at) || Date.now()) : formatEventTime(Date.now()),
-                description: `Live status fetched from Pathao Merchant API for ${consignmentId}.`
-              }
-            ]
-          };
-        }
-      } catch (err) {
+    try {
+      const { res } = await pathaoAuthorizedFetch(
+        storeId,
+        `${PATHAO_LIVE_BASE}/aladdin/api/v1/orders/${encodeURIComponent(consignmentId)}/info`,
+        { method: "GET" }
+      );
+      if (res?.ok) {
+        const body = await res.json();
+        const status = body.data?.order_status || "In Transit";
         return {
-          consignmentId,
-          orderNumber,
+          consignmentId: body.data?.consignment_id || consignmentId,
+          orderNumber: body.data?.merchant_order_id || orderNumber,
           courier: "Pathao Parcel",
-          status: "Unavailable",
-          deliveryFee: 0,
+          status,
+          deliveryFee: Number(body.data?.delivery_fee) || 0,
           trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(consignmentId)}`,
           isSandbox: false,
-          timeline: [],
-          error: err instanceof Error ? err.message : "Unable to fetch live Pathao tracking info."
+          timeline: [
+            {
+              status,
+              time: body.data?.updated_at ? formatEventTime(Date.parse(body.data.updated_at) || Date.now()) : formatEventTime(Date.now()),
+              description: `Live status fetched from Pathao Merchant API for ${consignmentId}.`
+            }
+          ]
         };
       }
+    } catch (err) {
+      return {
+        consignmentId,
+        orderNumber,
+        courier: "Pathao Parcel",
+        status: "Unavailable",
+        deliveryFee: 0,
+        trackingUrl: `https://pathao.com/track?consignment=${encodeURIComponent(consignmentId)}`,
+        isSandbox: false,
+        timeline: [],
+        error: formatPathaoError(err, "live", "Unable to fetch live Pathao tracking info.")
+      };
     }
   }
   let record = pathaoSimulatedOrders.get(consignmentId);
@@ -2992,35 +3197,46 @@ async function listPathaoPickupStores(storeId) {
       error: "Connect Pathao credentials first, then test connection."
     };
   }
-  const useRealApi = config.env === "live" || Boolean(config.clientId && config.clientId !== "sandbox-merchant-client" && config.password);
+  const useRealApi = shouldUseRealPathaoApi(config);
   if (useRealApi) {
-    const tokenResult = await getPathaoAccessToken(storeId);
-    if (!tokenResult.token) {
-      return {
-        ok: false,
-        isSandbox: config.env !== "live",
-        stores: [],
-        message: "",
-        error: tokenResult.error || "Could not authenticate with Pathao API."
-      };
-    }
     const baseUrl = config.env === "live" ? PATHAO_LIVE_BASE : PATHAO_SANDBOX_BASE;
     try {
-      const res = await fetch(`${baseUrl}/aladdin/api/v1/stores`, {
-        method: "GET",
-        headers: {
-          Accept: "application/json",
-          Authorization: `Bearer ${tokenResult.token}`
-        }
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      const { res, error: authErr } = await pathaoAuthorizedFetch(
+        storeId,
+        `${baseUrl}/aladdin/api/v1/stores`,
+        { method: "GET" }
+      );
+      if (!res) {
         return {
           ok: false,
           isSandbox: config.env !== "live",
           stores: [],
           message: "",
-          error: body?.message || `Pathao rejected store lookup (${res.status}).`
+          error: authErr || "Could not authenticate with Pathao API."
+        };
+      }
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const envName = config.env === "live" ? "Live" : "Sandbox";
+        const nestedErr = typeof body?.error === "string" ? body.error : body?.error?.description || "";
+        const upstreamMsg = [body?.message, nestedErr].filter(Boolean).join(" \u2014 ");
+        if (res.status === 401) {
+          const otherEnv = config.env === "sandbox" ? "Live" : "Sandbox";
+          const shortAuthErr = config.refreshToken && (!config.clientId || !config.clientSecret) ? "Add Client ID & Secret to auto-refresh, or paste a fresh Access Token." : authErr || `Use an active ${envName} Access Token (not ${otherEnv} or Client ID).`;
+          return {
+            ok: false,
+            isSandbox: config.env !== "live",
+            stores: [],
+            message: "",
+            error: `Pathao ${envName} rejected token (401). ${shortAuthErr}${upstreamMsg ? ` [${upstreamMsg}]` : ""}`
+          };
+        }
+        return {
+          ok: false,
+          isSandbox: config.env !== "live",
+          stores: [],
+          message: "",
+          error: upstreamMsg || `Pathao rejected store lookup (${res.status}).`
         };
       }
       const rawList = Array.isArray(body?.data?.data) ? body.data.data : [];
@@ -3042,7 +3258,7 @@ async function listPathaoPickupStores(storeId) {
         isSandbox: config.env !== "live",
         stores: [],
         message: "",
-        error: err instanceof Error ? err.message : "Unable to reach Pathao API."
+        error: formatPathaoError(err, config.env, "Unable to reach Pathao API.")
       };
     }
   }
@@ -3055,6 +3271,1534 @@ async function listPathaoPickupStores(storeId) {
     ],
     message: "Sandbox connection verified! Sample pickup stores loaded for testing."
   };
+}
+
+// src/utils/courierSmartPaste.ts
+function isCourierProviderId(value) {
+  return value === "pathao" || value === "ncm" || value === "upaya";
+}
+function sanitizeCourierError(message, fallback) {
+  const raw = typeof message === "string" ? message.trim() : "";
+  if (!raw) return fallback;
+  const cleaned = raw.replace(/(bearer|token|key)\s+[a-zA-Z0-9._~+/=-]{12,}/gi, "$1 [redacted]").replace(/[a-zA-Z0-9_-]{32,}/g, (m) => m.includes("-") ? m : "[redacted]").slice(0, 220);
+  return cleaned || fallback;
+}
+
+// server/courierAdapters.ts
+var NCM_LIVE_BASE = "https://portal.nepalcanmove.com";
+var NCM_SANDBOX_BASE = "https://demo.nepalcanmove.com";
+var UPAYA_LIVE_BASE = "https://delivery.upaya.com.np";
+var COURIER_FETCH_TIMEOUT_MS = 1e4;
+var NCM_SIM_STAGES = [
+  "Order Created",
+  "Pickup Scheduled",
+  "Received at Origin Branch",
+  "In Transit to Destination Branch",
+  "Out for Delivery",
+  "Delivered"
+];
+var UPAYA_SIM_STAGES = [
+  "Booking Created",
+  "Driver Assigned",
+  "Picked Up",
+  "In Transit",
+  "Arriving Shortly",
+  "Delivered"
+];
+var SEAL_PREFIXES = {
+  ncm: "ncm:v1:",
+  upaya: "upy:v1:"
+};
+var globalCourierStore = globalThis;
+var ncmConfigsByStore = globalCourierStore.__ncmConfigsByStore ??= /* @__PURE__ */ new Map();
+var upayaConfigsByStore = globalCourierStore.__upayaConfigsByStore ??= /* @__PURE__ */ new Map();
+var simOrders = globalCourierStore.__otherCourierSimOrders ??= /* @__PURE__ */ new Map();
+function getTokenMap(provider) {
+  return provider === "ncm" ? ncmConfigsByStore : upayaConfigsByStore;
+}
+function formatTime(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+function maskLabel(prefix, env, token) {
+  if (env === "sandbox" && (!token || token.startsWith("sandbox-"))) {
+    return `${prefix} Sandbox`;
+  }
+  const suffix = token.length >= 4 ? `\u2022\u2022\u2022\u2022${token.slice(-4)}` : "Connected";
+  return `${prefix} (${suffix})`;
+}
+function sealCourierTokenConfig(provider, cfg) {
+  if (!cfg?.apiToken) return "";
+  const key = getServerSealingKey();
+  if (!key) return "";
+  const payload = JSON.stringify({
+    env: cfg.env === "live" ? "live" : "sandbox",
+    connectionMode: cfg.connectionMode === "platform_managed" ? "platform_managed" : "byo_merchant",
+    apiToken: cfg.apiToken.trim().slice(0, 1e3),
+    locationId: (cfg.locationId || "").trim().slice(0, 80),
+    locationName: (cfg.locationName || "").trim().slice(0, 120),
+    accountLabel: (cfg.accountLabel || "").trim().slice(0, 120)
+  });
+  const iv = crypto4.randomBytes(12);
+  const cipher = crypto4.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(payload, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${SEAL_PREFIXES[provider]}${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+function unsealCourierTokenConfig(provider, sealed) {
+  const prefix = SEAL_PREFIXES[provider];
+  if (!sealed || typeof sealed !== "string" || !sealed.startsWith(prefix)) {
+    return null;
+  }
+  const key = getServerSealingKey();
+  if (!key) return null;
+  const parts = sealed.split(":");
+  if (parts.length !== 5) return null;
+  try {
+    const iv = Buffer.from(parts[2], "hex");
+    const tag = Buffer.from(parts[3], "hex");
+    const ciphertext = Buffer.from(parts[4], "hex");
+    const decipher = crypto4.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    const parsed = JSON.parse(plaintext);
+    if (!parsed?.apiToken) return null;
+    return {
+      env: parsed.env === "live" ? "live" : "sandbox",
+      connectionMode: parsed.connectionMode === "platform_managed" ? "platform_managed" : "byo_merchant",
+      apiToken: String(parsed.apiToken).trim().slice(0, 1e3),
+      locationId: String(parsed.locationId || "").trim().slice(0, 80),
+      locationName: String(parsed.locationName || "").trim().slice(0, 120),
+      accountLabel: String(parsed.accountLabel || "").trim().slice(0, 120)
+    };
+  } catch {
+    return null;
+  }
+}
+function getCourierStatus(storeId, provider) {
+  if (provider === "pathao") {
+    const cfg2 = getStorePathao(storeId);
+    const label = cfg2?.username || (cfg2?.authMode === "token" ? cfg2.env === "live" ? "Pathao API Key" : "Pathao Sandbox" : cfg2 ? "Pathao Sandbox" : "");
+    return {
+      provider: "pathao",
+      configured: Boolean(cfg2),
+      env: cfg2?.env ?? "sandbox",
+      connectionMode: "byo_merchant",
+      accountLabel: label,
+      locationId: cfg2?.pathaoStoreId ?? "",
+      locationName: cfg2?.pathaoStoreId ? `Store #${cfg2.pathaoStoreId}` : "",
+      clientId: cfg2?.clientId ?? "",
+      username: cfg2?.username ?? "",
+      authMode: cfg2?.authMode ?? "oauth",
+      hasRefreshToken: Boolean(cfg2?.refreshToken)
+    };
+  }
+  const cfg = getTokenMap(provider).get(storeId);
+  return {
+    provider,
+    configured: Boolean(cfg),
+    env: cfg?.env ?? "sandbox",
+    connectionMode: cfg?.connectionMode ?? "byo_merchant",
+    accountLabel: cfg?.accountLabel ?? "",
+    locationId: cfg?.locationId ?? "",
+    locationName: cfg?.locationName ?? ""
+  };
+}
+function parseNcmBranchList(raw) {
+  const candidates = Array.isArray(raw) ? raw : raw && typeof raw === "object" && Array.isArray(raw.data) ? raw.data : raw && typeof raw === "object" && Array.isArray(raw.branches) ? raw.branches : [];
+  const out = [];
+  for (let i = 0; i < candidates.length && out.length < 150; i++) {
+    const entry = candidates[i];
+    if (typeof entry === "string" && entry.trim()) {
+      const name = entry.trim().slice(0, 80);
+      out.push({ id: name, name, address: "NCM Branch", isDefault: i === 0 });
+      continue;
+    }
+    if (Array.isArray(entry) && typeof entry[0] === "string") {
+      const name = entry[0].trim().slice(0, 80);
+      const area = typeof entry[1] === "string" ? entry[1].trim().slice(0, 120) : "NCM Branch";
+      if (name) out.push({ id: name, name, address: area, isDefault: i === 0 });
+      continue;
+    }
+    if (entry && typeof entry === "object") {
+      const rec = entry;
+      const rawName = rec.name || rec.branch_name || rec.branch || rec.title || rec.code;
+      const rawId = rec.code || rec.id || rawName;
+      const name = typeof rawName === "string" ? rawName.trim().slice(0, 80) : "";
+      const id = rawId !== void 0 && rawId !== null ? String(rawId).trim().slice(0, 80) : name;
+      const address = typeof rec.address === "string" ? rec.address.trim().slice(0, 160) : typeof rec.municipality === "string" ? rec.municipality.trim().slice(0, 160) : "NCM Branch";
+      if (name && id) {
+        out.push({ id, name, address, isDefault: Boolean(rec.is_default || i === 0) });
+      }
+    }
+  }
+  return out;
+}
+async function fetchNcmLocations(env, apiToken) {
+  if (env === "sandbox" && (!apiToken || apiToken.startsWith("sandbox-"))) {
+    return {
+      ok: true,
+      locations: [
+        { id: "TINKUNE", name: "Tinkune (Kathmandu Hub)", address: "Kathmandu Valley", isDefault: true },
+        { id: "POKHARA", name: "Pokhara Branch", address: "Lakeside Road, Pokhara", isDefault: false },
+        { id: "BIRATNAGAR", name: "Biratnagar Branch", address: "Main Road, Biratnagar", isDefault: false }
+      ]
+    };
+  }
+  const baseUrl = env === "live" ? NCM_LIVE_BASE : NCM_SANDBOX_BASE;
+  const headers = {
+    Accept: "application/json",
+    Authorization: `Token ${apiToken}`
+  };
+  try {
+    let res = await fetch(`${baseUrl}/api/v2/vendor/assigned-branches`, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(COURIER_FETCH_TIMEOUT_MS)
+    });
+    if (res.status === 404 || res.status === 405) {
+      res = await fetch(`${baseUrl}/api/v2/branches`, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(COURIER_FETCH_TIMEOUT_MS)
+      });
+    }
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        locations: [],
+        error: "NCM rejected this API token. Copy a fresh token from your NCM Merchant Portal."
+      };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        locations: [],
+        error: sanitizeCourierError(
+          body?.detail || body?.message || body?.error || "",
+          `Could not verify your NCM token (status ${res.status}).`
+        )
+      };
+    }
+    const parsed = parseNcmBranchList(body);
+    return {
+      ok: true,
+      locations: parsed.length > 0 ? parsed : [{ id: "TINKUNE", name: "Tinkune (Default)", address: "NCM Assigned Branch", isDefault: true }]
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      locations: [],
+      error: sanitizeCourierError(
+        err instanceof Error ? err.message : "",
+        "Could not reach Nepal Can Move right now. Please try again."
+      )
+    };
+  }
+}
+async function verifyUpayaKey(env, apiToken) {
+  if (env === "sandbox" && (!apiToken || apiToken.startsWith("sandbox-"))) {
+    return {
+      ok: true,
+      locations: [
+        { id: "KTM-HUB", name: "Kathmandu Metro Hub (Sandbox)", address: "Ring Road Pickup Zone", isDefault: true }
+      ],
+      message: "Upaya test mode activated."
+    };
+  }
+  try {
+    const res = await fetch(`${UPAYA_LIVE_BASE}/api/v1/profile`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${apiToken}`,
+        "X-API-Key": apiToken
+      },
+      signal: AbortSignal.timeout(COURIER_FETCH_TIMEOUT_MS)
+    });
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        locations: [],
+        message: "",
+        error: "Upaya rejected this API key. Copy it again from your Upaya merchant profile."
+      };
+    }
+    if (res.ok) {
+      const body = await res.json().catch(() => ({}));
+      const label = body?.data?.business_name || body?.data?.company_name || body?.data?.name || body?.business_name || body?.name || "Upaya Merchant Hub";
+      return {
+        ok: true,
+        locations: [{ id: "UPAYA-MAIN", name: String(label).slice(0, 80), address: "Verified Merchant Account", isDefault: true }],
+        message: `Connected to Upaya as ${String(label).slice(0, 80)}.`
+      };
+    }
+    if (res.status === 404 || res.status === 405) {
+      return {
+        ok: true,
+        locations: [{ id: "UPAYA-MAIN", name: "Upaya Default Pickup", address: "Key saved \xB7 verified on first booking", isDefault: true }],
+        message: "Upaya API key saved securely. Live access will be confirmed on your first booking."
+      };
+    }
+    return {
+      ok: false,
+      locations: [],
+      message: "",
+      error: `Upaya returned status ${res.status}. Please check your API key and try again.`
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      locations: [],
+      message: "",
+      error: sanitizeCourierError(
+        err instanceof Error ? err.message : "",
+        "Could not reach Upaya right now. Please try again."
+      )
+    };
+  }
+}
+async function connectCourierAccount(storeId, provider, input) {
+  const env = input.env === "live" ? "live" : "sandbox";
+  const connectionMode = input.connectionMode === "platform_managed" ? "platform_managed" : "byo_merchant";
+  if (provider === "pathao") {
+    const existing2 = getStorePathao(storeId);
+    const cleanTokenInput = (val) => {
+      let s = (val || "").trim();
+      if (s.startsWith('"') && s.endsWith('"') || s.startsWith("'") && s.endsWith("'")) {
+        s = s.slice(1, -1).trim();
+      }
+      return s.replace(/^bearer\s+/i, "").trim().slice(0, 4e3);
+    };
+    const existingClientId = existing2?.clientId && existing2.clientId !== "sandbox-merchant-client" ? existing2.clientId : "";
+    const existingClientSecret = existing2?.clientSecret && existing2.clientSecret !== "sandbox-client-secret" ? existing2.clientSecret : "";
+    const existingAccess = existing2?.accessToken && !existing2.accessToken.startsWith("sandbox-") ? existing2.accessToken : "";
+    const existingRefresh = existing2?.refreshToken && !existing2.refreshToken.startsWith("sandbox-") ? existing2.refreshToken : "";
+    const rawAccess = cleanTokenInput(input.accessToken || input.apiKey || input.apiToken);
+    const rawRefresh = cleanTokenInput(input.refreshToken);
+    const clientId = (input.clientId || "").trim().slice(0, 80) || (input.authMode === "token" ? existingClientId : "");
+    const clientSecret = (input.clientSecret || "").trim() || existingClientSecret;
+    const username = (input.username || "").trim().slice(0, 160);
+    const password = (input.password || "").trim() || existing2?.password || "";
+    const requestedStoreId = (input.pathaoStoreId || input.locationId || "").trim().slice(0, 80);
+    const wantsTokenMode = input.authMode === "token" || Boolean(rawAccess || rawRefresh) || existing2?.authMode === "token" && !username && !password;
+    const accessToken = rawAccess || (wantsTokenMode ? existingAccess : "");
+    const refreshToken = rawRefresh || (wantsTokenMode ? existingRefresh : "");
+    if (env === "live") {
+      if (wantsTokenMode) {
+        const canRefresh = Boolean(refreshToken && clientId && clientSecret);
+        if (!accessToken && !canRefresh) {
+          return {
+            ok: false,
+            provider,
+            env,
+            connectionMode,
+            accountLabel: "",
+            locationId: "",
+            locationName: "",
+            locations: [],
+            sealedToken: "",
+            message: "",
+            error: "Paste your Pathao API Key (or Refresh Token together with Client ID & Secret)."
+          };
+        }
+      } else if (!clientId || !clientSecret || !username || !password) {
+        return {
+          ok: false,
+          provider,
+          env,
+          connectionMode,
+          accountLabel: "",
+          locationId: "",
+          locationName: "",
+          locations: [],
+          sealedToken: "",
+          message: "",
+          error: "Please fill in Client ID, Client Secret, Account Email, and Password."
+        };
+      }
+    }
+    const cfg = wantsTokenMode ? {
+      env,
+      authMode: "token",
+      clientId,
+      clientSecret,
+      username,
+      password,
+      accessToken: accessToken || (env === "sandbox" ? "sandbox-pathao-token" : void 0),
+      refreshToken: refreshToken || void 0,
+      pathaoStoreId: requestedStoreId || "1",
+      cachedToken: accessToken || void 0
+    } : {
+      env,
+      authMode: "oauth",
+      clientId: clientId || "sandbox-merchant-client",
+      clientSecret: clientSecret || "sandbox-client-secret",
+      username: username || "merchant@socialdesk.store",
+      password,
+      pathaoStoreId: requestedStoreId || "1"
+    };
+    bindStorePathao(storeId, cfg);
+    const hasRealCreds = wantsTokenMode ? Boolean(
+      accessToken && !accessToken.startsWith("sandbox-") || refreshToken && !refreshToken.startsWith("sandbox-")
+    ) : Boolean(clientId && clientId !== "sandbox-merchant-client" && password);
+    let locations2 = [];
+    if (env === "live" || hasRealCreds) {
+      const storesRes = await listPathaoPickupStores(storeId);
+      if (!storesRes.ok) {
+        if (existing2) bindStorePathao(storeId, existing2);
+        else unbindStorePathao(storeId);
+        return {
+          ok: false,
+          provider,
+          env,
+          connectionMode,
+          accountLabel: "",
+          locationId: "",
+          locationName: "",
+          locations: [],
+          sealedToken: "",
+          message: "",
+          error: sanitizeCourierError(
+            storesRes.error || "",
+            wantsTokenMode ? `Pathao ${env === "live" ? "Live" : "Sandbox"} rejected this API Key / Refresh Token. Check your credentials and try again.` : `Pathao ${env === "live" ? "Live" : "Sandbox"} rejected these credentials. Double-check your Client ID, Secret, Email, and Password.`
+          )
+        };
+      }
+      locations2 = storesRes.stores.map((s) => ({
+        id: s.id,
+        name: s.name,
+        address: s.address,
+        isDefault: s.isDefault
+      }));
+    } else {
+      locations2 = [
+        { id: "1", name: "Main Shop Pickup (Sandbox)", address: "Kathmandu Valley Hub", isDefault: true },
+        { id: "2", name: "Branch Warehouse (Sandbox)", address: "Lalitpur Dispatch Point", isDefault: false }
+      ];
+    }
+    const latestCfg = getStorePathao(storeId) ?? cfg;
+    const matchedStore = locations2.find((s) => s.id === requestedStoreId) || locations2.find((s) => s.isDefault) || locations2[0];
+    const finalStoreId = matchedStore?.id || latestCfg.pathaoStoreId || "1";
+    const finalStoreName = matchedStore?.name || `Store #${finalStoreId}`;
+    const finalCfg = { ...latestCfg, pathaoStoreId: finalStoreId };
+    bindStorePathao(storeId, finalCfg);
+    const sealedToken2 = sealConnectedPathao(finalCfg);
+    const accountLabel2 = env === "live" ? wantsTokenMode ? `Pathao V2${finalCfg.refreshToken ? " (Refresh Ready)" : ""}` : finalCfg.username : hasRealCreds ? `Pathao Sandbox API${finalCfg.refreshToken ? " (Refresh Ready)" : ""}` : "Pathao Sandbox";
+    return {
+      ok: true,
+      provider,
+      env,
+      connectionMode,
+      accountLabel: accountLabel2,
+      locationId: finalStoreId,
+      locationName: finalStoreName,
+      locations: locations2,
+      sealedToken: sealedToken2,
+      clientId: finalCfg.clientId,
+      username: finalCfg.username,
+      message: env === "live" ? `Connected to Pathao Parcel Live${matchedStore ? ` \xB7 ${finalStoreName}` : ""}.` : hasRealCreds ? `Connected to Pathao Sandbox API${matchedStore ? ` \xB7 ${finalStoreName}` : ""}.` : "Pathao test mode is ready for instant booking trials."
+    };
+  }
+  const map = getTokenMap(provider);
+  const existing = map.get(storeId);
+  const rawToken = (input.apiToken || "").trim().slice(0, 1e3);
+  const apiToken = rawToken || (existing?.env === env ? existing.apiToken : "") || (env === "sandbox" ? `sandbox-${provider}-token` : "");
+  if (env === "live" && !apiToken) {
+    return {
+      ok: false,
+      provider,
+      env,
+      connectionMode,
+      accountLabel: "",
+      locationId: "",
+      locationName: "",
+      locations: [],
+      sealedToken: "",
+      message: "",
+      error: provider === "ncm" ? "Paste your NCM API token to connect." : "Paste your Upaya API key to connect."
+    };
+  }
+  let locations = [];
+  let message = "";
+  if (provider === "ncm") {
+    const check = await fetchNcmLocations(env, apiToken);
+    if (!check.ok) {
+      return {
+        ok: false,
+        provider,
+        env,
+        connectionMode,
+        accountLabel: "",
+        locationId: "",
+        locationName: "",
+        locations: [],
+        sealedToken: "",
+        message: "",
+        error: check.error || "Could not verify NCM API token."
+      };
+    }
+    locations = check.locations;
+    message = env === "live" ? `Connected to Nepal Can Move (${locations.length} branch${locations.length === 1 ? "" : "es"} ready).` : "NCM test mode is ready for instant booking trials.";
+  } else {
+    const check = await verifyUpayaKey(env, apiToken);
+    if (!check.ok) {
+      return {
+        ok: false,
+        provider,
+        env,
+        connectionMode,
+        accountLabel: "",
+        locationId: "",
+        locationName: "",
+        locations: [],
+        sealedToken: "",
+        message: "",
+        error: check.error || "Could not verify Upaya API key."
+      };
+    }
+    locations = check.locations;
+    message = check.message;
+  }
+  const chosen = locations.find((l) => l.id === input.locationId) || locations.find((l) => l.isDefault) || locations[0];
+  const locationId = chosen?.id || input.locationId || "";
+  const locationName = chosen?.name || input.locationName || locationId;
+  const accountLabel = maskLabel(provider === "ncm" ? "NCM" : "Upaya", env, apiToken);
+  const storedCfg = {
+    env,
+    connectionMode,
+    apiToken,
+    locationId,
+    locationName,
+    accountLabel
+  };
+  map.set(storeId, storedCfg);
+  const sealedToken = sealCourierTokenConfig(provider, storedCfg);
+  return {
+    ok: true,
+    provider,
+    env,
+    connectionMode,
+    accountLabel,
+    locationId,
+    locationName,
+    locations,
+    sealedToken,
+    message
+  };
+}
+function hydrateCourierConnection(storeId, provider, sealedToken) {
+  if (provider === "pathao") {
+    const unsealed2 = unsealConnectedPathao(sealedToken);
+    if (!unsealed2) return null;
+    bindStorePathao(storeId, unsealed2);
+    return getCourierStatus(storeId, "pathao");
+  }
+  const unsealed = unsealCourierTokenConfig(provider, sealedToken);
+  if (!unsealed) return null;
+  getTokenMap(provider).set(storeId, unsealed);
+  return getCourierStatus(storeId, provider);
+}
+function disconnectCourierAccount(storeId, provider) {
+  if (provider === "pathao") {
+    unbindStorePathao(storeId);
+    return;
+  }
+  getTokenMap(provider).delete(storeId);
+}
+async function listCourierLocations(storeId, provider) {
+  if (provider === "pathao") {
+    const res = await listPathaoPickupStores(storeId);
+    return {
+      ok: res.ok,
+      isSandbox: res.isSandbox,
+      locations: res.stores.map((s) => ({
+        id: s.id,
+        name: s.name,
+        address: s.address,
+        isDefault: s.isDefault
+      })),
+      message: res.message,
+      error: res.error
+    };
+  }
+  const cfg = getTokenMap(provider).get(storeId);
+  if (!cfg) {
+    return {
+      ok: false,
+      isSandbox: true,
+      locations: [],
+      message: "",
+      error: `Connect ${provider === "ncm" ? "NCM" : "Upaya"} first to check pickup branches.`
+    };
+  }
+  if (provider === "ncm") {
+    const res = await fetchNcmLocations(cfg.env, cfg.apiToken);
+    return {
+      ok: res.ok,
+      isSandbox: cfg.env !== "live",
+      locations: res.locations,
+      message: res.ok ? `Loaded ${res.locations.length} NCM branch${res.locations.length === 1 ? "" : "es"}.` : "",
+      error: res.error
+    };
+  }
+  return {
+    ok: true,
+    isSandbox: cfg.env !== "live",
+    locations: [
+      {
+        id: cfg.locationId || "UPAYA-MAIN",
+        name: cfg.locationName || "Upaya Default Pickup",
+        address: cfg.env === "live" ? "Verified Upaya account" : "Test mode hub",
+        isDefault: true
+      }
+    ],
+    message: "Upaya pickup hub ready."
+  };
+}
+async function bookCourierConsignment(provider, params) {
+  if (provider === "pathao") {
+    const res = await bookConsignmentWithPathao(params);
+    return { ...res, provider: "pathao" };
+  }
+  const { storeId, orderNumber, recipientName, recipientPhone, recipientAddress, deliveryZone, amountToCollect } = params;
+  const cfg = getTokenMap(provider).get(storeId);
+  const isLive = cfg?.env === "live";
+  if (provider === "ncm") {
+    if (isLive && cfg) {
+      try {
+        const destBranch = params.destinationBranch?.trim() || (deliveryZone === "outside_valley" ? "POKHARA" : cfg.locationId || "TINKUNE");
+        const res = await fetch(`${NCM_LIVE_BASE}/api/v1/order/create`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            Authorization: `Token ${cfg.apiToken}`
+          },
+          signal: AbortSignal.timeout(COURIER_FETCH_TIMEOUT_MS),
+          body: JSON.stringify({
+            name: recipientName.slice(0, 100),
+            phone: recipientPhone.slice(0, 32),
+            phone2: "",
+            cod_charge: String(Math.max(0, Math.round(amountToCollect))),
+            address: recipientAddress.slice(0, 220),
+            fbranch: cfg.locationId || "TINKUNE",
+            branch: destBranch,
+            package: (params.itemDescription || orderNumber || "Parcel").slice(0, 120),
+            instruction: (params.specialInstruction || "Please call before delivery").slice(0, 200),
+            vref_id: orderNumber
+          })
+        });
+        const body = await res.json().catch(() => ({}));
+        const cid = body?.orderid ?? body?.id;
+        if (!res.ok || !cid) {
+          return {
+            success: false,
+            provider: "ncm",
+            consignmentId: "",
+            trackingNumber: "",
+            deliveryFee: 0,
+            orderStatus: "Error",
+            trackingUrl: "",
+            isSandbox: false,
+            message: "",
+            error: sanitizeCourierError(
+              body?.detail || body?.message || body?.Error || "",
+              `NCM rejected booking (status ${res.status}). Check your token and destination branch.`
+            )
+          };
+        }
+        const consignmentId3 = String(cid);
+        return {
+          success: true,
+          provider: "ncm",
+          consignmentId: consignmentId3,
+          trackingNumber: consignmentId3,
+          deliveryFee: deliveryZone === "outside_valley" ? 160 : 110,
+          orderStatus: "Order Created",
+          trackingUrl: `https://portal.nepalcanmove.com/order/track?id=${encodeURIComponent(consignmentId3)}`,
+          isSandbox: false,
+          message: "NCM consignment booked via Live API."
+        };
+      } catch (err) {
+        return {
+          success: false,
+          provider: "ncm",
+          consignmentId: "",
+          trackingNumber: "",
+          deliveryFee: 0,
+          orderStatus: "Error",
+          trackingUrl: "",
+          isSandbox: false,
+          message: "",
+          error: sanitizeCourierError(
+            err instanceof Error ? err.message : "",
+            "Failed to reach Nepal Can Move API."
+          )
+        };
+      }
+    }
+    const suffix2 = Math.floor(1e5 + Math.random() * 9e5);
+    const consignmentId2 = `NCM-SBX-${suffix2}`;
+    const deliveryFee2 = deliveryZone === "outside_valley" ? 160 : 110;
+    const now2 = Date.now();
+    simOrders.set(consignmentId2, {
+      storeId,
+      provider: "ncm",
+      consignmentId: consignmentId2,
+      orderNumber,
+      recipientName,
+      recipientAddress,
+      amountToCollect,
+      deliveryFee: deliveryFee2,
+      createdAt: now2,
+      stageIndex: 0,
+      status: NCM_SIM_STAGES[0],
+      stageTimestamps: { 0: now2 }
+    });
+    return {
+      success: true,
+      provider: "ncm",
+      consignmentId: consignmentId2,
+      trackingNumber: consignmentId2,
+      deliveryFee: deliveryFee2,
+      orderStatus: NCM_SIM_STAGES[0],
+      trackingUrl: `https://portal.nepalcanmove.com/order/track?id=${encodeURIComponent(consignmentId2)}`,
+      isSandbox: true,
+      message: "NCM consignment booked in test mode."
+    };
+  }
+  if (isLive && cfg) {
+    try {
+      const res = await fetch(`${UPAYA_LIVE_BASE}/api/v1/orders`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: `Bearer ${cfg.apiToken}`,
+          "X-API-Key": cfg.apiToken
+        },
+        signal: AbortSignal.timeout(COURIER_FETCH_TIMEOUT_MS),
+        body: JSON.stringify({
+          merchant_order_id: orderNumber,
+          recipient_name: recipientName.slice(0, 100),
+          recipient_phone: recipientPhone.slice(0, 32),
+          recipient_address: recipientAddress.slice(0, 220),
+          cod_amount: Math.max(0, Math.round(amountToCollect)),
+          item_quantity: Math.max(1, Math.round(Number(params.itemQuantity) || 1)),
+          item_description: (params.itemDescription || "Social Shop Parcel").slice(0, 200),
+          note: (params.specialInstruction || "Please call before delivery").slice(0, 200)
+        })
+      });
+      const body = await res.json().catch(() => ({}));
+      const cid = body?.data?.tracking_id || body?.data?.order_id || body?.tracking_id || body?.order_id;
+      if (!res.ok || !cid) {
+        return {
+          success: false,
+          provider: "upaya",
+          consignmentId: "",
+          trackingNumber: "",
+          deliveryFee: 0,
+          orderStatus: "Error",
+          trackingUrl: "",
+          isSandbox: false,
+          message: "",
+          error: sanitizeCourierError(
+            body?.message || body?.error || "",
+            `Upaya rejected booking (status ${res.status}). Check your API key or book manually.`
+          )
+        };
+      }
+      const consignmentId2 = String(cid);
+      return {
+        success: true,
+        provider: "upaya",
+        consignmentId: consignmentId2,
+        trackingNumber: consignmentId2,
+        deliveryFee: Number(body?.data?.delivery_fee) || (deliveryZone === "outside_valley" ? 180 : 120),
+        orderStatus: "Booking Created",
+        trackingUrl: `https://delivery.upaya.com.np/track/${encodeURIComponent(consignmentId2)}`,
+        isSandbox: false,
+        message: "Upaya delivery booked via Live API."
+      };
+    } catch (err) {
+      return {
+        success: false,
+        provider: "upaya",
+        consignmentId: "",
+        trackingNumber: "",
+        deliveryFee: 0,
+        orderStatus: "Error",
+        trackingUrl: "",
+        isSandbox: false,
+        message: "",
+        error: sanitizeCourierError(
+          err instanceof Error ? err.message : "",
+          "Failed to reach Upaya API."
+        )
+      };
+    }
+  }
+  const suffix = Math.floor(1e5 + Math.random() * 9e5);
+  const consignmentId = `UPY-SBX-${suffix}`;
+  const deliveryFee = deliveryZone === "outside_valley" ? 180 : 120;
+  const now = Date.now();
+  simOrders.set(consignmentId, {
+    storeId,
+    provider: "upaya",
+    consignmentId,
+    orderNumber,
+    recipientName,
+    recipientAddress,
+    amountToCollect,
+    deliveryFee,
+    createdAt: now,
+    stageIndex: 0,
+    status: UPAYA_SIM_STAGES[0],
+    stageTimestamps: { 0: now }
+  });
+  return {
+    success: true,
+    provider: "upaya",
+    consignmentId,
+    trackingNumber: consignmentId,
+    deliveryFee,
+    orderStatus: UPAYA_SIM_STAGES[0],
+    trackingUrl: `https://delivery.upaya.com.np/track/${encodeURIComponent(consignmentId)}`,
+    isSandbox: true,
+    message: "Upaya delivery booked in test mode."
+  };
+}
+async function getCourierTracking(storeId, provider, consignmentId, orderNumber = "") {
+  if (provider === "pathao") {
+    return getPathaoConsignmentTracking(storeId, consignmentId, orderNumber);
+  }
+  const label = provider === "ncm" ? "Nepal Can Move (NCM)" : "Upaya";
+  const stages = provider === "ncm" ? NCM_SIM_STAGES : UPAYA_SIM_STAGES;
+  const isSimulated = consignmentId.startsWith("NCM-SBX-") || consignmentId.startsWith("UPY-SBX-") || simOrders.has(consignmentId);
+  const cfg = getTokenMap(provider).get(storeId);
+  if (cfg?.env === "live" && !isSimulated && provider === "ncm") {
+    try {
+      const res = await fetch(
+        `${NCM_LIVE_BASE}/api/v1/order/status?id=${encodeURIComponent(consignmentId)}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json", Authorization: `Token ${cfg.apiToken}` },
+          signal: AbortSignal.timeout(COURIER_FETCH_TIMEOUT_MS)
+        }
+      );
+      if (res.ok) {
+        const raw = await res.json().catch(() => []);
+        const events = Array.isArray(raw) ? raw : [];
+        const latest = events[events.length - 1]?.status || (!Array.isArray(raw) ? raw?.last_delivery_status || raw?.status : "") || "In Transit";
+        return {
+          consignmentId,
+          orderNumber,
+          courier: label,
+          status: latest,
+          deliveryFee: 0,
+          trackingUrl: `https://portal.nepalcanmove.com/order/track?id=${encodeURIComponent(consignmentId)}`,
+          isSandbox: false,
+          timeline: events.length > 0 ? events.map((ev) => ({
+            status: ev.status || "Update",
+            time: ev.added_time ? formatTime(Date.parse(ev.added_time) || Date.now()) : formatTime(Date.now()),
+            description: `${label} status update`
+          })) : [{ status: latest, time: formatTime(Date.now()), description: `Live status from ${label}.` }]
+        };
+      }
+    } catch {
+      return {
+        consignmentId,
+        orderNumber,
+        courier: label,
+        status: "Unavailable",
+        deliveryFee: 0,
+        trackingUrl: "",
+        isSandbox: false,
+        timeline: [],
+        error: `Could not reach ${label} for live tracking right now.`
+      };
+    }
+  }
+  let record = simOrders.get(consignmentId);
+  if (record && record.storeId !== storeId) {
+    return {
+      consignmentId,
+      orderNumber,
+      courier: label,
+      status: "Unavailable",
+      deliveryFee: 0,
+      trackingUrl: "",
+      isSandbox: true,
+      timeline: [],
+      error: "You do not have permission to view this consignment."
+    };
+  }
+  if (!record) {
+    const now = Date.now();
+    record = {
+      storeId,
+      provider,
+      consignmentId,
+      orderNumber,
+      recipientName: "Customer",
+      recipientAddress: "Delivery Address",
+      amountToCollect: 0,
+      deliveryFee: provider === "ncm" ? 110 : 120,
+      createdAt: now,
+      stageIndex: 0,
+      status: stages[0],
+      stageTimestamps: { 0: now }
+    };
+    simOrders.set(consignmentId, record);
+  }
+  const timeline = [];
+  for (let i = 0; i <= record.stageIndex && i < stages.length; i++) {
+    timeline.push({
+      status: stages[i],
+      time: formatTime(record.stageTimestamps[i] || record.createdAt),
+      description: `${label} \xB7 ${stages[i]} (${consignmentId})`
+    });
+  }
+  return {
+    consignmentId,
+    orderNumber: record.orderNumber || orderNumber,
+    courier: label,
+    status: record.status,
+    deliveryFee: record.deliveryFee,
+    trackingUrl: provider === "ncm" ? `https://portal.nepalcanmove.com/order/track?id=${encodeURIComponent(consignmentId)}` : `https://delivery.upaya.com.np/track/${encodeURIComponent(consignmentId)}`,
+    isSandbox: true,
+    timeline
+  };
+}
+function advanceCourierSimulation(storeId, provider, consignmentId, nextStatus) {
+  if (provider === "pathao") {
+    const res = progressPathaoSimulationStep(storeId, consignmentId, nextStatus);
+    return { ok: res.ok, status: res.status, error: res.error, httpStatus: res.httpStatus };
+  }
+  const stages = provider === "ncm" ? NCM_SIM_STAGES : UPAYA_SIM_STAGES;
+  const record = simOrders.get(consignmentId);
+  if (record && record.storeId !== storeId) {
+    return { ok: false, status: "Forbidden", error: "Permission denied.", httpStatus: 403 };
+  }
+  if (!record) {
+    return { ok: false, status: "Not Found", error: "Test shipment not found.", httpStatus: 404 };
+  }
+  let targetIndex = record.stageIndex + 1;
+  if (nextStatus) {
+    const idx = stages.indexOf(nextStatus);
+    if (idx !== -1) targetIndex = idx;
+  }
+  if (targetIndex >= stages.length) targetIndex = stages.length - 1;
+  const now = Date.now();
+  for (let i = record.stageIndex + 1; i <= targetIndex; i++) {
+    record.stageTimestamps[i] = now;
+  }
+  record.stageIndex = targetIndex;
+  record.status = stages[targetIndex];
+  return { ok: true, status: record.status };
+}
+
+// server/couriers/platformCredentials.ts
+function readEnv(key) {
+  const raw = process.env[key];
+  return typeof raw === "string" ? raw.trim() : "";
+}
+function resolvePathaoPlatformCreds() {
+  const clientId = readEnv("PATHAO_MASTER_CLIENT_ID");
+  const clientSecret = readEnv("PATHAO_MASTER_CLIENT_SECRET");
+  const username = readEnv("PATHAO_MASTER_USERNAME");
+  const password = readEnv("PATHAO_MASTER_PASSWORD");
+  if (!clientId || !clientSecret || !username || !password) return null;
+  return {
+    clientId,
+    clientSecret,
+    username,
+    password,
+    defaultStoreId: readEnv("PATHAO_MASTER_DEFAULT_STORE_ID") || "1"
+  };
+}
+function resolveNcmPlatformCreds() {
+  const apiToken = readEnv("NCM_MASTER_API_TOKEN");
+  if (!apiToken) return null;
+  return {
+    apiToken,
+    defaultLocationId: readEnv("NCM_MASTER_BRANCH_CODE") || "TINKUNE",
+    defaultLocationName: readEnv("NCM_MASTER_BRANCH_NAME") || "Tinkune"
+  };
+}
+function resolveUpayaPlatformCreds() {
+  const apiToken = readEnv("UPAYA_MASTER_API_KEY");
+  if (!apiToken) return null;
+  return {
+    apiToken,
+    defaultLocationId: readEnv("UPAYA_MASTER_HUB_ID") || "UPAYA-MAIN",
+    defaultLocationName: readEnv("UPAYA_MASTER_HUB_NAME") || "Upaya Merchant Hub"
+  };
+}
+
+// server/couriers/providers/ncmAuthProvider.ts
+var ncmAuthProvider = {
+  provider: "ncm",
+  displayName: "Nepal Can Move (NCM)",
+  getCapability() {
+    const liveReady = Boolean(resolveNcmPlatformCreds());
+    return {
+      provider: "ncm",
+      displayName: "Nepal Can Move (NCM)",
+      platformLiveReady: liveReady,
+      supportsOneClick: true,
+      authStrategies: liveReady ? ["platform_managed_live", "byo_merchant_live", "sandbox"] : ["byo_merchant_live", "sandbox"]
+    };
+  },
+  async oneClickConnect(storeId, options) {
+    const master = options.preferLiveIfAvailable ? resolveNcmPlatformCreds() : null;
+    if (master) {
+      const liveRes = await connectCourierAccount(storeId, "ncm", {
+        env: "live",
+        connectionMode: "platform_managed",
+        apiToken: master.apiToken,
+        locationId: master.defaultLocationId,
+        locationName: master.defaultLocationName
+      });
+      return {
+        provider: "ncm",
+        ok: liveRes.ok,
+        strategy: "platform_managed_live",
+        env: "live",
+        connectionMode: "platform_managed",
+        accountLabel: "NCM Partner (Managed)",
+        locationId: liveRes.locationId || master.defaultLocationId,
+        locationName: liveRes.locationName || master.defaultLocationName,
+        locations: liveRes.locations,
+        sealedToken: liveRes.sealedToken,
+        message: liveRes.ok ? `Connected to Nepal Can Move (NCM) Live \xB7 ${liveRes.locationName || master.defaultLocationName}.` : "",
+        error: liveRes.error
+      };
+    }
+    const sbxRes = await connectCourierAccount(storeId, "ncm", {
+      env: "sandbox",
+      connectionMode: "platform_managed"
+    });
+    return {
+      provider: "ncm",
+      ok: sbxRes.ok,
+      strategy: "sandbox",
+      env: "sandbox",
+      connectionMode: "platform_managed",
+      accountLabel: "NCM One-Click (Test Mode)",
+      locationId: sbxRes.locationId,
+      locationName: sbxRes.locationName,
+      locations: sbxRes.locations,
+      sealedToken: sbxRes.sealedToken,
+      message: sbxRes.ok ? "NCM connected in test mode. Live auto-booking activates once your token or partner account is linked." : "",
+      error: sbxRes.error
+    };
+  }
+};
+
+// server/couriers/providers/pathaoAuthProvider.ts
+var PATHAO_LIVE_BASE2 = "https://api-hermes.pathao.com";
+async function tryCreateOrFindPathaoPickupStore(storeId, fallbackStoreId, shopProfile) {
+  const shopName = (shopProfile?.shopName || "").trim().slice(0, 50);
+  const shopPhone = (shopProfile?.shopPhone || "").replace(/[^\d+]/g, "").slice(0, 15);
+  const shopAddress = (shopProfile?.shopAddress || "").trim().slice(0, 120);
+  if (!shopName || !shopPhone || !shopAddress) {
+    return { id: fallbackStoreId, name: `Store #${fallbackStoreId}` };
+  }
+  const tokenRes = await getPathaoAccessToken(storeId);
+  if (!tokenRes.token) {
+    return { id: fallbackStoreId, name: `Store #${fallbackStoreId}` };
+  }
+  try {
+    const res = await fetch(`${PATHAO_LIVE_BASE2}/aladdin/api/v1/stores`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${tokenRes.token}`
+      },
+      signal: AbortSignal.timeout(15e3),
+      body: JSON.stringify({
+        name: shopName,
+        contact_name: shopName,
+        contact_number: shopPhone,
+        address: shopAddress,
+        city_id: 1,
+        zone_id: 1,
+        area_id: 1
+      })
+    });
+    if (res.ok) {
+      const body = await res.json().catch(() => ({}));
+      if (body?.data?.store_id !== void 0 && body?.data?.store_id !== null) {
+        return {
+          id: String(body.data.store_id),
+          name: String(body.data.store_name || shopName).slice(0, 80)
+        };
+      }
+    }
+  } catch {
+  }
+  return { id: fallbackStoreId, name: `Store #${fallbackStoreId}` };
+}
+var pathaoAuthProvider = {
+  provider: "pathao",
+  displayName: "Pathao Parcel",
+  getCapability() {
+    const liveReady = Boolean(resolvePathaoPlatformCreds());
+    return {
+      provider: "pathao",
+      displayName: "Pathao Parcel",
+      platformLiveReady: liveReady,
+      supportsOneClick: true,
+      authStrategies: liveReady ? ["platform_managed_live", "byo_merchant_live", "sandbox"] : ["byo_merchant_live", "sandbox"]
+    };
+  },
+  async oneClickConnect(storeId, options) {
+    const master = options.preferLiveIfAvailable ? resolvePathaoPlatformCreds() : null;
+    if (master) {
+      const liveRes = await connectCourierAccount(storeId, "pathao", {
+        env: "live",
+        connectionMode: "platform_managed",
+        clientId: master.clientId,
+        clientSecret: master.clientSecret,
+        username: master.username,
+        password: master.password,
+        pathaoStoreId: master.defaultStoreId
+      });
+      if (!liveRes.ok) {
+        return {
+          provider: "pathao",
+          ok: false,
+          strategy: "platform_managed_live",
+          env: "live",
+          connectionMode: "platform_managed",
+          accountLabel: "",
+          locationId: "",
+          locationName: "",
+          locations: [],
+          sealedToken: "",
+          message: "",
+          error: liveRes.error || "Could not authenticate Pathao platform account."
+        };
+      }
+      const provisioned = await tryCreateOrFindPathaoPickupStore(
+        storeId,
+        liveRes.locationId || master.defaultStoreId,
+        options.shopProfile
+      );
+      return {
+        provider: "pathao",
+        ok: true,
+        strategy: "platform_managed_live",
+        env: "live",
+        connectionMode: "platform_managed",
+        accountLabel: "Pathao Partner (Managed)",
+        locationId: provisioned.id,
+        locationName: provisioned.name,
+        locations: liveRes.locations,
+        sealedToken: liveRes.sealedToken,
+        message: `Connected to Pathao Parcel Live \xB7 ${provisioned.name}.`
+      };
+    }
+    const sbxRes = await connectCourierAccount(storeId, "pathao", {
+      env: "sandbox",
+      connectionMode: "platform_managed"
+    });
+    return {
+      provider: "pathao",
+      ok: sbxRes.ok,
+      strategy: "sandbox",
+      env: "sandbox",
+      connectionMode: "platform_managed",
+      accountLabel: "Pathao One-Click (Test Mode)",
+      locationId: sbxRes.locationId,
+      locationName: sbxRes.locationName,
+      locations: sbxRes.locations,
+      sealedToken: sbxRes.sealedToken,
+      message: sbxRes.ok ? "Pathao connected in test mode. Live auto-booking activates once your account or partner keys are linked." : "",
+      error: sbxRes.error
+    };
+  }
+};
+
+// server/couriers/providers/upayaAuthProvider.ts
+var upayaAuthProvider = {
+  provider: "upaya",
+  displayName: "Upaya",
+  getCapability() {
+    const liveReady = Boolean(resolveUpayaPlatformCreds());
+    return {
+      provider: "upaya",
+      displayName: "Upaya",
+      platformLiveReady: liveReady,
+      supportsOneClick: true,
+      authStrategies: liveReady ? ["platform_managed_live", "byo_merchant_live", "sandbox"] : ["byo_merchant_live", "sandbox"]
+    };
+  },
+  async oneClickConnect(storeId, options) {
+    const master = options.preferLiveIfAvailable ? resolveUpayaPlatformCreds() : null;
+    if (master) {
+      const liveRes = await connectCourierAccount(storeId, "upaya", {
+        env: "live",
+        connectionMode: "platform_managed",
+        apiToken: master.apiToken,
+        locationId: master.defaultLocationId,
+        locationName: master.defaultLocationName
+      });
+      return {
+        provider: "upaya",
+        ok: liveRes.ok,
+        strategy: "platform_managed_live",
+        env: "live",
+        connectionMode: "platform_managed",
+        accountLabel: "Upaya Partner (Managed)",
+        locationId: liveRes.locationId || master.defaultLocationId,
+        locationName: liveRes.locationName || master.defaultLocationName,
+        locations: liveRes.locations,
+        sealedToken: liveRes.sealedToken,
+        message: liveRes.ok ? `Connected to Upaya Live \xB7 ${liveRes.locationName || master.defaultLocationName}.` : "",
+        error: liveRes.error
+      };
+    }
+    const sbxRes = await connectCourierAccount(storeId, "upaya", {
+      env: "sandbox",
+      connectionMode: "platform_managed"
+    });
+    return {
+      provider: "upaya",
+      ok: sbxRes.ok,
+      strategy: "sandbox",
+      env: "sandbox",
+      connectionMode: "platform_managed",
+      accountLabel: "Upaya One-Click (Test Mode)",
+      locationId: sbxRes.locationId,
+      locationName: sbxRes.locationName,
+      locations: sbxRes.locations,
+      sealedToken: sbxRes.sealedToken,
+      message: sbxRes.ok ? "Upaya connected in test mode. Live auto-booking activates once your API key or partner account is linked." : "",
+      error: sbxRes.error
+    };
+  }
+};
+
+// server/couriers/registry.ts
+var COURIER_AUTH_REGISTRY = {
+  pathao: pathaoAuthProvider,
+  ncm: ncmAuthProvider,
+  upaya: upayaAuthProvider
+};
+function getCourierAuthProvider(provider) {
+  return COURIER_AUTH_REGISTRY[provider];
+}
+function listCourierCapabilities() {
+  return Object.values(COURIER_AUTH_REGISTRY).map(
+    (adapter) => adapter.getCapability()
+  );
+}
+
+// server/couriers/connectService.ts
+async function connectSelectedCouriers(options) {
+  const uniqueProviders = Array.from(new Set(options.providers));
+  const preferLiveIfAvailable = options.preferLiveIfAvailable !== false;
+  const results = await Promise.all(
+    uniqueProviders.map(async (provider) => {
+      const adapter = getCourierAuthProvider(provider);
+      try {
+        return await adapter.oneClickConnect(options.storeId, {
+          preferLiveIfAvailable,
+          shopProfile: options.shopProfile
+        });
+      } catch {
+        return {
+          provider,
+          ok: false,
+          strategy: preferLiveIfAvailable ? "platform_managed_live" : "sandbox",
+          env: preferLiveIfAvailable ? "live" : "sandbox",
+          connectionMode: "platform_managed",
+          accountLabel: "",
+          locationId: "",
+          locationName: "",
+          locations: [],
+          sealedToken: "",
+          message: "",
+          error: `Could not connect ${adapter.displayName}. Please try again.`
+        };
+      }
+    })
+  );
+  const connectedCount = results.filter((r) => r.ok).length;
+  const failedCount = results.length - connectedCount;
+  return {
+    ok: connectedCount > 0 && failedCount === 0,
+    results,
+    connectedCount,
+    failedCount
+  };
+}
+
+// server/routes/courierRoutes.ts
+function registerCourierRoutes(app, deps) {
+  const { verifyStoreAccess: verifyStoreAccess2 } = deps;
+  app.get("/api/couriers/capabilities", async (req, res) => {
+    const access = await verifyStoreAccess2(req, req.query.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    res.json({ ok: true, providers: listCourierCapabilities() });
+  });
+  app.post("/api/couriers/connect-batch", async (req, res) => {
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, true);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error, results: [] });
+      return;
+    }
+    const rawList = Array.isArray(body?.providers) ? body.providers : [];
+    const validProviders = [];
+    for (const item of rawList) {
+      if (isCourierProviderId(item) && !validProviders.includes(item)) {
+        validProviders.push(item);
+      }
+    }
+    if (validProviders.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: "Select at least one supported shipping provider to connect.",
+        results: []
+      });
+      return;
+    }
+    if (validProviders.length > 6) {
+      res.status(400).json({
+        ok: false,
+        error: "Too many shipping providers selected at once.",
+        results: []
+      });
+      return;
+    }
+    const result = await connectSelectedCouriers({
+      storeId: access.storeId,
+      providers: validProviders,
+      preferLiveIfAvailable: body?.preferLiveIfAvailable !== false,
+      shopProfile: {
+        shopName: typeof body?.shopName === "string" ? body.shopName.trim().slice(0, 80) : "",
+        shopPhone: typeof body?.shopPhone === "string" ? body.shopPhone.trim().slice(0, 32) : "",
+        shopAddress: typeof body?.shopAddress === "string" ? body.shopAddress.trim().slice(0, 220) : ""
+      }
+    });
+    if (result.connectedCount === 0) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+  app.get("/api/couriers/:provider/status", async (req, res) => {
+    const provider = req.params.provider;
+    if (!isCourierProviderId(provider)) {
+      res.status(404).json({ error: "Unsupported courier provider." });
+      return;
+    }
+    const access = await verifyStoreAccess2(req, req.query.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    res.json(getCourierStatus(access.storeId, provider));
+  });
+  app.post("/api/couriers/:provider/connect", async (req, res) => {
+    const provider = req.params.provider;
+    if (!isCourierProviderId(provider)) {
+      res.status(404).json({ ok: false, error: "Unsupported courier provider." });
+      return;
+    }
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, true);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    const result = await connectCourierAccount(access.storeId, provider, {
+      env: body?.env === "live" ? "live" : "sandbox",
+      authMode: body?.authMode === "token" || body?.authMode === "oauth" ? body.authMode : void 0,
+      accessToken: typeof body?.accessToken === "string" ? body.accessToken : "",
+      apiKey: typeof body?.apiKey === "string" ? body.apiKey : "",
+      refreshToken: typeof body?.refreshToken === "string" ? body.refreshToken : "",
+      clientId: typeof body?.clientId === "string" ? body.clientId : "",
+      clientSecret: typeof body?.clientSecret === "string" ? body.clientSecret : "",
+      username: typeof body?.username === "string" ? body.username : "",
+      password: typeof body?.password === "string" ? body.password : "",
+      pathaoStoreId: typeof body?.pathaoStoreId === "string" ? body.pathaoStoreId : "",
+      apiToken: typeof body?.apiToken === "string" ? body.apiToken : "",
+      locationId: typeof body?.locationId === "string" ? body.locationId : "",
+      locationName: typeof body?.locationName === "string" ? body.locationName : ""
+    });
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+  app.post("/api/couriers/:provider/hydrate", async (req, res) => {
+    const provider = req.params.provider;
+    if (!isCourierProviderId(provider)) {
+      res.status(404).json({ ok: false, error: "Unsupported courier provider." });
+      return;
+    }
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, true);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    const sealed = typeof body?.sealedToken === "string" ? body.sealedToken : "";
+    if (!sealed) {
+      res.status(400).json({ ok: false, error: "Missing sealed credentials." });
+      return;
+    }
+    const summary = hydrateCourierConnection(access.storeId, provider, sealed);
+    if (!summary) {
+      res.status(400).json({
+        ok: false,
+        error: "Could not restore saved courier credentials. Please reconnect.",
+        keyMismatch: true
+      });
+      return;
+    }
+    res.json({ ok: true, ...summary });
+  });
+  app.get("/api/couriers/:provider/locations", async (req, res) => {
+    const provider = req.params.provider;
+    if (!isCourierProviderId(provider)) {
+      res.status(404).json({ ok: false, error: "Unsupported courier provider." });
+      return;
+    }
+    const access = await verifyStoreAccess2(req, req.query.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    const result = await listCourierLocations(access.storeId, provider);
+    if (!result.ok) {
+      res.status(502).json(result);
+      return;
+    }
+    res.json(result);
+  });
+  app.post("/api/couriers/:provider/book", async (req, res) => {
+    const provider = req.params.provider;
+    if (!isCourierProviderId(provider)) {
+      res.status(404).json({ success: false, error: "Unsupported courier provider." });
+      return;
+    }
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ success: false, error: access.error });
+      return;
+    }
+    const rawAmount = body?.amountToCollect === void 0 || body?.amountToCollect === null || body?.amountToCollect === "" ? 0 : Number(body.amountToCollect);
+    if (!Number.isFinite(rawAmount) || rawAmount < 0 || rawAmount > 1e7) {
+      res.status(400).json({
+        success: false,
+        error: "COD amount must be a valid non-negative number."
+      });
+      return;
+    }
+    const rawZone = typeof body?.deliveryZone === "string" ? body.deliveryZone.trim() : "inside_valley";
+    const deliveryZone = rawZone === "outside_valley" || rawZone === "pickup" ? rawZone : "inside_valley";
+    const rawQty = Number(body?.itemQuantity);
+    const itemQuantity = Number.isFinite(rawQty) ? Math.min(1e3, Math.max(1, Math.round(rawQty))) : 1;
+    const result = await bookCourierConsignment(provider, {
+      storeId: access.storeId,
+      orderId: typeof body?.orderId === "string" ? body.orderId.trim().slice(0, 128) : "",
+      orderNumber: typeof body?.orderNumber === "string" ? body.orderNumber.trim().slice(0, 40) : "ORD-1001",
+      recipientName: typeof body?.recipientName === "string" ? body.recipientName.trim().slice(0, 100) : "Customer",
+      recipientPhone: typeof body?.recipientPhone === "string" ? body.recipientPhone.trim().slice(0, 32) : "",
+      recipientAddress: typeof body?.recipientAddress === "string" ? body.recipientAddress.trim().slice(0, 220) : "Kathmandu",
+      deliveryZone,
+      destinationBranch: typeof body?.destinationBranch === "string" ? body.destinationBranch.trim().slice(0, 80) : "",
+      amountToCollect: Math.round(rawAmount * 100) / 100,
+      itemQuantity,
+      itemDescription: typeof body?.itemDescription === "string" ? body.itemDescription.trim().slice(0, 200) : "Social Store Parcel",
+      specialInstruction: typeof body?.specialInstruction === "string" ? body.specialInstruction.trim().slice(0, 200) : ""
+    });
+    if (!result.success) {
+      res.status(502).json(result);
+      return;
+    }
+    res.json(result);
+  });
+  app.get("/api/couriers/:provider/track", async (req, res) => {
+    const provider = req.params.provider;
+    if (!isCourierProviderId(provider)) {
+      res.status(404).json({ error: "Unsupported courier provider." });
+      return;
+    }
+    const access = await verifyStoreAccess2(req, req.query.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const consignmentId = typeof req.query.consignmentId === "string" ? req.query.consignmentId.trim().slice(0, 120) : "";
+    const orderNumber = typeof req.query.orderNumber === "string" ? req.query.orderNumber.trim().slice(0, 40) : "";
+    if (!consignmentId) {
+      res.status(400).json({ error: "Missing consignmentId." });
+      return;
+    }
+    const info = await getCourierTracking(access.storeId, provider, consignmentId, orderNumber);
+    if (info.isSandbox && info.status === "Unavailable" && info.error) {
+      res.status(403).json(info);
+      return;
+    }
+    res.json(info);
+  });
+  app.post("/api/couriers/:provider/simulate-step", async (req, res) => {
+    const provider = req.params.provider;
+    if (!isCourierProviderId(provider)) {
+      res.status(404).json({ ok: false, error: "Unsupported courier provider." });
+      return;
+    }
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    const consignmentId = typeof body?.consignmentId === "string" ? body.consignmentId.trim().slice(0, 120) : "";
+    const nextStatus = typeof body?.nextStatus === "string" ? body.nextStatus.trim().slice(0, 80) : void 0;
+    if (!consignmentId) {
+      res.status(400).json({ ok: false, error: "Missing consignmentId." });
+      return;
+    }
+    const progressed = advanceCourierSimulation(access.storeId, provider, consignmentId, nextStatus);
+    if (!progressed.ok) {
+      res.status(progressed.httpStatus ?? 403).json({
+        ok: false,
+        error: progressed.error || "Could not update consignment."
+      });
+      return;
+    }
+    const info = await getCourierTracking(access.storeId, provider, consignmentId);
+    res.json({ ok: true, tracking: info });
+  });
+  app.post("/api/couriers/:provider/disconnect", async (req, res) => {
+    const provider = req.params.provider;
+    if (!isCourierProviderId(provider)) {
+      res.status(404).json({ ok: false, error: "Unsupported courier provider." });
+      return;
+    }
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, true);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    disconnectCourierAccount(access.storeId, provider);
+    res.json({ ok: true });
+  });
 }
 
 // server/routes/pathaoRoutes.ts
@@ -3070,6 +4814,8 @@ function registerPathaoRoutes(app, deps) {
     res.json({
       configured: Boolean(cfg),
       env: cfg?.env ?? "sandbox",
+      authMode: cfg?.authMode ?? "oauth",
+      hasRefreshToken: Boolean(cfg?.refreshToken),
       clientId: cfg?.clientId ?? "",
       username: cfg?.username ?? "",
       pathaoStoreId: cfg?.pathaoStoreId ?? ""
@@ -3084,21 +4830,48 @@ function registerPathaoRoutes(app, deps) {
     }
     const { storeId } = access;
     const env = body?.env === "live" ? "live" : "sandbox";
-    const clientId = typeof body?.clientId === "string" ? body.clientId.trim().slice(0, 80) : "";
     const existing = getStorePathao(storeId);
+    const rawAccess = typeof body?.accessToken === "string" && body.accessToken.trim() ? body.accessToken.trim().slice(0, 4e3) : typeof body?.apiKey === "string" && body.apiKey.trim() ? body.apiKey.trim().slice(0, 4e3) : "";
+    const rawRefresh = typeof body?.refreshToken === "string" && body.refreshToken.trim() ? body.refreshToken.trim().slice(0, 4e3) : "";
+    const clientId = typeof body?.clientId === "string" ? body.clientId.trim().slice(0, 80) : "";
     const clientSecret = typeof body?.clientSecret === "string" && body.clientSecret.trim() ? body.clientSecret.trim() : existing?.clientSecret || "";
     const username = typeof body?.username === "string" ? body.username.trim().slice(0, 160) : "";
     const password = typeof body?.password === "string" && body.password.trim() ? body.password.trim() : existing?.password || "";
     const pathaoStoreId = typeof body?.pathaoStoreId === "string" ? body.pathaoStoreId.trim().slice(0, 80) : "";
-    if (env === "live" && (!clientId || !clientSecret || !username || !password)) {
-      res.status(400).json({
-        ok: false,
-        error: "Client ID, Client Secret, Account Email, and Password are required for Pathao Live mode."
-      });
-      return;
+    const wantsTokenMode = body?.authMode === "token" || Boolean(rawAccess || rawRefresh);
+    const accessToken = rawAccess || (wantsTokenMode ? existing?.accessToken || "" : "");
+    const refreshToken = rawRefresh || (wantsTokenMode ? existing?.refreshToken || "" : "");
+    if (env === "live") {
+      if (wantsTokenMode) {
+        if (!accessToken && !(refreshToken && clientId && clientSecret)) {
+          res.status(400).json({
+            ok: false,
+            error: "Pathao API Key (or Refresh Token with Client ID & Secret) is required for Live mode."
+          });
+          return;
+        }
+      } else if (!clientId || !clientSecret || !username || !password) {
+        res.status(400).json({
+          ok: false,
+          error: "API Key & Refresh Token (or Client ID, Client Secret, Account Email & Password) are required for Pathao Live mode."
+        });
+        return;
+      }
     }
-    const cfg = {
+    const cfg = wantsTokenMode ? {
       env,
+      authMode: "token",
+      clientId,
+      clientSecret,
+      username,
+      password,
+      accessToken: accessToken || (env === "sandbox" ? "sandbox-pathao-token" : void 0),
+      refreshToken: refreshToken || void 0,
+      pathaoStoreId: pathaoStoreId || "1",
+      cachedToken: accessToken || void 0
+    } : {
+      env,
+      authMode: "oauth",
       clientId: clientId || "sandbox-merchant-client",
       clientSecret: clientSecret || "sandbox-client-secret",
       username: username || "merchant@socialdesk.store",
@@ -3111,6 +4884,8 @@ function registerPathaoRoutes(app, deps) {
       ok: true,
       configured: true,
       env: cfg.env,
+      authMode: cfg.authMode,
+      hasRefreshToken: Boolean(cfg.refreshToken),
       clientId: cfg.clientId,
       username: cfg.username,
       pathaoStoreId: cfg.pathaoStoreId,
@@ -3262,8 +5037,538 @@ function registerPathaoRoutes(app, deps) {
   });
 }
 
+// server/pushNotifications.ts
+import { generateVAPIDKeys, sendNotification, setVapidDetails } from "web-push";
+var MAX_SUBSCRIPTIONS_PER_STORE = 100;
+var subscriptionStore = /* @__PURE__ */ new Map();
+var cachedVapidState = null;
+var vapidConfigured = false;
+function isPlaceholderSecret(val) {
+  if (!val) return true;
+  const trimmed = val.trim();
+  return !trimmed || trimmed.startsWith("MY_");
+}
+function resolveVapidState() {
+  if (cachedVapidState) return cachedVapidState;
+  const envPub = process.env["VAPID_PUBLIC_KEY"]?.trim();
+  const envPriv = process.env["VAPID_PRIVATE_KEY"]?.trim();
+  const rawSubject = process.env["VAPID_SUBJECT"]?.trim();
+  const subject = rawSubject && (rawSubject.startsWith("mailto:") || rawSubject.startsWith("https://")) ? rawSubject : "mailto:support@socialdesk.app";
+  if (!isPlaceholderSecret(envPub) && !isPlaceholderSecret(envPriv) && envPub && envPriv) {
+    cachedVapidState = {
+      publicKey: envPub,
+      privateKey: envPriv,
+      subject,
+      persistent: true
+    };
+  } else {
+    const generated = generateVAPIDKeys();
+    cachedVapidState = {
+      publicKey: generated.publicKey,
+      privateKey: generated.privateKey,
+      subject,
+      persistent: false
+    };
+  }
+  return cachedVapidState;
+}
+function ensureWebPushConfigured() {
+  const state = resolveVapidState();
+  if (!vapidConfigured) {
+    setVapidDetails(state.subject, state.publicKey, state.privateKey);
+    vapidConfigured = true;
+  }
+  return state;
+}
+function sanitizePushUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return "/";
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return "/";
+  return trimmed.slice(0, 240);
+}
+function normalizePushSubscriptionInput(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw;
+  if (typeof obj.endpoint !== "string") return null;
+  const trimmedEndpoint = obj.endpoint.trim();
+  if (!trimmedEndpoint || trimmedEndpoint.length > 2048) return null;
+  try {
+    const parsed = new URL(trimmedEndpoint);
+    if (parsed.protocol !== "https:") return null;
+  } catch {
+    return null;
+  }
+  const p256dh = typeof obj.keys?.p256dh === "string" ? obj.keys.p256dh.trim() : "";
+  const auth = typeof obj.keys?.auth === "string" ? obj.keys.auth.trim() : "";
+  if (!p256dh || !auth || p256dh.length > 512 || auth.length > 512) return null;
+  return {
+    endpoint: trimmedEndpoint,
+    keys: { p256dh, auth }
+  };
+}
+function upsertPushSubscription(targetMap, input) {
+  let storeSubs = targetMap.get(input.storeId);
+  if (!storeSubs) {
+    storeSubs = /* @__PURE__ */ new Map();
+    targetMap.set(input.storeId, storeSubs);
+  }
+  const existing = storeSubs.get(input.subscription.endpoint);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (!existing && storeSubs.size >= MAX_SUBSCRIPTIONS_PER_STORE) {
+    const oldestKey = storeSubs.keys().next().value;
+    if (oldestKey) storeSubs.delete(oldestKey);
+  }
+  const record = {
+    endpoint: input.subscription.endpoint,
+    keys: input.subscription.keys,
+    uid: input.uid,
+    storeId: input.storeId,
+    userAgent: (input.userAgent || "").trim().slice(0, 180),
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now
+  };
+  storeSubs.set(record.endpoint, record);
+  return record;
+}
+function removePushSubscription(targetMap, params) {
+  const storeSubs = targetMap.get(params.storeId);
+  if (!storeSubs) return 0;
+  let removed = 0;
+  if (params.endpoint) {
+    const record = storeSubs.get(params.endpoint);
+    if (record && record.uid === params.uid) {
+      storeSubs.delete(params.endpoint);
+      removed = 1;
+    }
+  } else {
+    for (const [endpoint, record] of storeSubs.entries()) {
+      if (record.uid === params.uid) {
+        storeSubs.delete(endpoint);
+        removed += 1;
+      }
+    }
+  }
+  if (storeSubs.size === 0) {
+    targetMap.delete(params.storeId);
+  }
+  return removed;
+}
+function buildIncomingMessagePushPayload(event) {
+  const channelLabel = event.channel === "instagram" ? "Instagram" : event.channel === "whatsapp" ? "WhatsApp" : "Facebook";
+  const kindLabel = event.sourceType === "comment" ? "comment" : "message";
+  const cleanSender = event.senderName.trim().slice(0, 48) || "Customer";
+  const cleanSnippet = event.text.replace(/\s+/g, " ").trim().slice(0, 110);
+  return {
+    title: `${channelLabel} ${kindLabel} \xB7 ${cleanSender}`,
+    body: cleanSnippet || "Sent a new inquiry in your inbox.",
+    url: sanitizePushUrl(
+      event.conversationId ? `/?tab=inbox&conv=${encodeURIComponent(event.conversationId)}` : "/?tab=inbox"
+    ),
+    tag: `msg-${event.channel}-${cleanSender.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 18) || "chat"}`
+  };
+}
+function buildNewOrderPushPayload(input) {
+  const cleanCustomer = input.customerName.trim().slice(0, 48) || "A customer";
+  const cleanProduct = input.productName.trim().slice(0, 64) || "an item";
+  const qty = Math.max(1, Math.min(999, Math.round(Number(input.qty) || 1)));
+  const cleanCode = input.submissionCode?.trim().slice(0, 24);
+  const paymentNote = input.paymentMethod === "esewa" ? " \xB7 eSewa paid" : input.paymentMethod === "khalti" ? " \xB7 Khalti paid" : input.paymentMethod === "qr_prepaid" ? " \xB7 QR Pay" : " \xB7 COD";
+  return {
+    title: `New Checkout Order${cleanCode ? ` (${cleanCode})` : ""}`,
+    body: `${cleanCustomer} ordered ${qty} \xD7 ${cleanProduct}${paymentNote}`,
+    url: sanitizePushUrl("/?tab=orders"),
+    tag: cleanCode ? `order-${cleanCode}` : "order-new-checkout"
+  };
+}
+function getStorePushSubscriberCount(storeId) {
+  return subscriptionStore.get(storeId)?.size ?? 0;
+}
+function hasUidPushSubscription(storeId, uid) {
+  const subs = subscriptionStore.get(storeId);
+  if (!subs) return false;
+  for (const rec of subs.values()) {
+    if (rec.uid === uid) return true;
+  }
+  return false;
+}
+function registerStorePushSubscription(input) {
+  return upsertPushSubscription(subscriptionStore, input);
+}
+function unregisterStorePushSubscription(params) {
+  return removePushSubscription(subscriptionStore, params);
+}
+async function sendStorePushNotification(storeId, payload, options) {
+  const subsMap = subscriptionStore.get(storeId);
+  if (!subsMap || subsMap.size === 0) {
+    return { sent: 0, failed: 0, pruned: 0 };
+  }
+  ensureWebPushConfigured();
+  const bodyStr = JSON.stringify({
+    title: payload.title.slice(0, 100),
+    body: payload.body.slice(0, 220),
+    url: sanitizePushUrl(payload.url),
+    tag: payload.tag.slice(0, 80)
+  });
+  let sent = 0;
+  let failed = 0;
+  let pruned = 0;
+  const targets = Array.from(subsMap.values()).filter(
+    (rec) => !options?.onlyUid || rec.uid === options.onlyUid
+  );
+  await Promise.all(
+    targets.map(async (record) => {
+      try {
+        await sendNotification(
+          {
+            endpoint: record.endpoint,
+            keys: record.keys
+          },
+          bodyStr,
+          { TTL: 3600 }
+        );
+        sent += 1;
+      } catch (err) {
+        const statusCode = typeof err === "object" && err !== null && "statusCode" in err ? Number(err.statusCode) : 0;
+        if (statusCode === 404 || statusCode === 410) {
+          subsMap.delete(record.endpoint);
+          pruned += 1;
+        } else {
+          failed += 1;
+        }
+      }
+    })
+  );
+  if (subsMap.size === 0) {
+    subscriptionStore.delete(storeId);
+  }
+  return { sent, failed, pruned };
+}
+
+// server/routes/pushRoutes.ts
+var CHECKOUT_NOTIFY_RATE_WINDOW_MS = 6e4;
+var CHECKOUT_NOTIFY_MAX_PER_IP = 15;
+var checkoutRateMap = /* @__PURE__ */ new Map();
+var recentCheckoutCodes = /* @__PURE__ */ new Map();
+function checkCheckoutNotifyRateLimit(ip, dedupKey) {
+  const now = Date.now();
+  if (recentCheckoutCodes.size > 500) {
+    for (const [k, ts] of recentCheckoutCodes.entries()) {
+      if (now - ts > 10 * 6e4) recentCheckoutCodes.delete(k);
+    }
+  }
+  const existingCodeTs = recentCheckoutCodes.get(dedupKey);
+  if (existingCodeTs && now - existingCodeTs < 10 * 6e4) {
+    return false;
+  }
+  const entry = checkoutRateMap.get(ip) ?? { windowStart: now, count: 0 };
+  if (now - entry.windowStart >= CHECKOUT_NOTIFY_RATE_WINDOW_MS) {
+    entry.windowStart = now;
+    entry.count = 0;
+  }
+  if (entry.count >= CHECKOUT_NOTIFY_MAX_PER_IP) {
+    checkoutRateMap.set(ip, entry);
+    return false;
+  }
+  entry.count += 1;
+  checkoutRateMap.set(ip, entry);
+  recentCheckoutCodes.set(dedupKey, now);
+  return true;
+}
+function registerPushRoutes(app, deps) {
+  const { verifyStoreAccess: verifyStoreAccess2 } = deps;
+  app.get("/api/push/vapid-key", async (req, res) => {
+    const access = await verifyStoreAccess2(req, req.query.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const vapid = resolveVapidState();
+    res.json({
+      ok: true,
+      publicKey: vapid.publicKey,
+      persistent: vapid.persistent,
+      subscribed: hasUidPushSubscription(access.storeId, access.uid),
+      storeSubscriberCount: getStorePushSubscriberCount(access.storeId)
+    });
+  });
+  app.post("/api/push/subscribe", async (req, res) => {
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    const normalized = normalizePushSubscriptionInput(body?.subscription);
+    if (!normalized) {
+      res.status(400).json({ ok: false, error: "Invalid Web Push subscription payload." });
+      return;
+    }
+    registerStorePushSubscription({
+      storeId: access.storeId,
+      uid: access.uid,
+      userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "",
+      subscription: normalized
+    });
+    res.json({
+      ok: true,
+      subscribed: true,
+      storeSubscriberCount: getStorePushSubscriberCount(access.storeId)
+    });
+  });
+  app.post("/api/push/unsubscribe", async (req, res) => {
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    const endpoint = typeof body?.endpoint === "string" ? body.endpoint.trim() : void 0;
+    const removed = unregisterStorePushSubscription({
+      storeId: access.storeId,
+      uid: access.uid,
+      endpoint
+    });
+    res.json({
+      ok: true,
+      removed,
+      subscribed: hasUidPushSubscription(access.storeId, access.uid),
+      storeSubscriberCount: getStorePushSubscriberCount(access.storeId)
+    });
+  });
+  app.post("/api/push/test", async (req, res) => {
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    const result = await sendStorePushNotification(
+      access.storeId,
+      {
+        title: "SocialDesk AI \xB7 Alerts Ready",
+        body: "You will receive instant alerts here when new DMs, comments, or checkout orders arrive.",
+        url: "/?tab=inbox",
+        tag: "socialdesk-test-alert"
+      },
+      { onlyUid: access.uid }
+    );
+    res.json({ ok: true, ...result });
+  });
+  app.post("/api/push/notify-checkout", async (req, res) => {
+    const body = req.body;
+    const storeId = typeof body?.storeId === "string" ? body.storeId.trim() : "";
+    const submissionCode = typeof body?.submissionCode === "string" ? body.submissionCode.trim() : "";
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(storeId)) {
+      res.status(400).json({ ok: false, error: "Invalid storeId." });
+      return;
+    }
+    if (!/^[a-zA-Z0-9_-]{3,40}$/.test(submissionCode)) {
+      res.status(400).json({ ok: false, error: "Invalid submissionCode." });
+      return;
+    }
+    const clientIp = req.ip || "unknown";
+    if (!checkCheckoutNotifyRateLimit(clientIp, `${storeId}:${submissionCode}`)) {
+      res.json({ ok: true, skipped: true });
+      return;
+    }
+    const customerName = typeof body?.customerName === "string" ? body.customerName.trim().slice(0, 48) : "Customer";
+    const productName = typeof body?.productName === "string" ? body.productName.trim().slice(0, 64) : "Product";
+    const paymentMethod = typeof body?.paymentMethod === "string" ? body.paymentMethod.trim().slice(0, 24) : "cod";
+    const qty = Math.max(1, Math.min(999, Math.round(Number(body?.qty) || 1)));
+    const payload = buildNewOrderPushPayload({
+      customerName,
+      productName,
+      submissionCode,
+      paymentMethod,
+      qty
+    });
+    const result = await sendStorePushNotification(storeId, payload);
+    res.json({ ok: true, ...result });
+  });
+}
+
+// server/abandonedCheckouts.ts
+var DRAFT_TTL_MS = 48 * 60 * 60 * 1e3;
+var MAX_DRAFTS_PER_STORE = 80;
+var draftStore = /* @__PURE__ */ new Map();
+function normalizeDraftPhoneDigits(phone) {
+  return phone.replace(/\D/g, "");
+}
+function isValidDraftId(raw) {
+  return typeof raw === "string" && /^[a-zA-Z0-9_-]{8,80}$/.test(raw.trim());
+}
+function pruneExpiredDrafts(storeMap, storeId, now = Date.now()) {
+  const bucket = storeMap.get(storeId);
+  if (!bucket) return;
+  for (const [id, rec] of bucket.entries()) {
+    if (now - rec.updatedAt > DRAFT_TTL_MS) {
+      bucket.delete(id);
+    }
+  }
+  if (bucket.size === 0) {
+    storeMap.delete(storeId);
+  }
+}
+function upsertAbandonedDraftInMap(storeMap, input, now = Date.now()) {
+  const digits = normalizeDraftPhoneDigits(input.customerPhone);
+  if (digits.length < 7) return null;
+  pruneExpiredDrafts(storeMap, input.storeId, now);
+  let bucket = storeMap.get(input.storeId);
+  if (!bucket) {
+    bucket = /* @__PURE__ */ new Map();
+    storeMap.set(input.storeId, bucket);
+  }
+  const existing = bucket.get(input.draftId);
+  if (!existing && bucket.size >= MAX_DRAFTS_PER_STORE) {
+    const oldestKey = bucket.keys().next().value;
+    if (oldestKey) bucket.delete(oldestKey);
+  }
+  const record = {
+    ...input,
+    customerName: input.customerName.trim().slice(0, 80),
+    customerPhone: input.customerPhone.trim().slice(0, 32),
+    productName: input.productName.trim().slice(0, 120) || "Product",
+    selectedVariant: input.selectedVariant?.trim().slice(0, 80) || void 0,
+    shippingAddress: input.shippingAddress.trim().slice(0, 240),
+    qty: Math.max(1, Math.min(100, Math.round(Number(input.qty) || 1))),
+    total: Math.max(0, Math.min(1e7, Math.round((Number(input.total) || 0) * 100) / 100)),
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now
+  };
+  bucket.set(record.draftId, record);
+  return record;
+}
+function removeAbandonedDraftInMap(storeMap, storeId, draftId) {
+  const bucket = storeMap.get(storeId);
+  if (!bucket) return false;
+  const deleted = bucket.delete(draftId);
+  if (bucket.size === 0) {
+    storeMap.delete(storeId);
+  }
+  return deleted;
+}
+function listAbandonedDraftsFromMap(storeMap, storeId, now = Date.now(), minAgeMs = 0) {
+  pruneExpiredDrafts(storeMap, storeId, now);
+  const bucket = storeMap.get(storeId);
+  if (!bucket) return [];
+  return Array.from(bucket.values()).filter((d) => now - d.updatedAt >= minAgeMs).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+function upsertAbandonedDraft(input) {
+  return upsertAbandonedDraftInMap(draftStore, input);
+}
+function removeAbandonedDraft(storeId, draftId) {
+  return removeAbandonedDraftInMap(draftStore, storeId, draftId);
+}
+function listAbandonedDrafts(storeId) {
+  return listAbandonedDraftsFromMap(draftStore, storeId, Date.now(), 0);
+}
+
+// server/routes/checkoutDraftRoutes.ts
+var DRAFT_RATE_WINDOW_MS = 6e4;
+var DRAFT_MAX_PER_IP = 25;
+var draftRateMap = /* @__PURE__ */ new Map();
+function allowDraftWrite(ip) {
+  const now = Date.now();
+  const entry = draftRateMap.get(ip) ?? { windowStart: now, count: 0 };
+  if (now - entry.windowStart >= DRAFT_RATE_WINDOW_MS) {
+    entry.windowStart = now;
+    entry.count = 0;
+  }
+  if (entry.count >= DRAFT_MAX_PER_IP) {
+    draftRateMap.set(ip, entry);
+    return false;
+  }
+  entry.count += 1;
+  draftRateMap.set(ip, entry);
+  return true;
+}
+var VALID_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+var VALID_ZONES = /* @__PURE__ */ new Set(["inside_valley", "outside_valley", "pickup"]);
+var VALID_CHANNELS = /* @__PURE__ */ new Set(["facebook", "instagram", "whatsapp", "web"]);
+var VALID_CURRENCIES = /* @__PURE__ */ new Set(["USD", "EUR", "GBP", "INR", "NPR", "PHP", "SGD", "AUD"]);
+function registerCheckoutDraftRoutes(app, deps) {
+  const { verifyStoreAccess: verifyStoreAccess2 } = deps;
+  app.post("/api/checkout-drafts", (req, res) => {
+    const clientIp = req.ip || "unknown";
+    if (!allowDraftWrite(clientIp)) {
+      res.status(429).json({ ok: false, error: "Too many updates. Please slow down." });
+      return;
+    }
+    const body = req.body;
+    const storeId = typeof body?.storeId === "string" ? body.storeId.trim() : "";
+    const productId = typeof body?.productId === "string" ? body.productId.trim() : "";
+    const rawDraftId = typeof body?.draftId === "string" ? body.draftId.trim() : "";
+    const customerPhone = typeof body?.customerPhone === "string" ? body.customerPhone.trim().slice(0, 32) : "";
+    if (!VALID_ID.test(storeId) || !VALID_ID.test(productId) || !isValidDraftId(rawDraftId)) {
+      res.status(400).json({ ok: false, error: "Invalid checkout draft identifiers." });
+      return;
+    }
+    if (normalizeDraftPhoneDigits(customerPhone).length < 7) {
+      res.json({ ok: true, skipped: true });
+      return;
+    }
+    const rawZone = typeof body?.deliveryZone === "string" ? body.deliveryZone : "inside_valley";
+    const deliveryZone = VALID_ZONES.has(rawZone) ? rawZone : "inside_valley";
+    const rawChannel = typeof body?.channel === "string" ? body.channel : "web";
+    const channel = VALID_CHANNELS.has(rawChannel) ? rawChannel : "web";
+    const rawCurrency = typeof body?.currency === "string" ? body.currency : "NPR";
+    const currency = VALID_CURRENCIES.has(rawCurrency) ? rawCurrency : "NPR";
+    upsertAbandonedDraft({
+      draftId: rawDraftId,
+      storeId,
+      productId,
+      productName: typeof body?.productName === "string" ? body.productName : "Product",
+      selectedVariant: typeof body?.selectedVariant === "string" ? body.selectedVariant : void 0,
+      qty: Number(body?.qty) || 1,
+      total: Number(body?.total) || 0,
+      currency,
+      deliveryZone,
+      customerName: typeof body?.customerName === "string" ? body.customerName : "",
+      customerPhone,
+      shippingAddress: typeof body?.shippingAddress === "string" ? body.shippingAddress : "",
+      channel
+    });
+    res.json({ ok: true });
+  });
+  app.post("/api/checkout-drafts/complete", (req, res) => {
+    const body = req.body;
+    const storeId = typeof body?.storeId === "string" ? body.storeId.trim() : "";
+    const rawDraftId = typeof body?.draftId === "string" ? body.draftId.trim() : "";
+    if (!VALID_ID.test(storeId) || !isValidDraftId(rawDraftId)) {
+      res.status(400).json({ ok: false, error: "Invalid draft reference." });
+      return;
+    }
+    removeAbandonedDraft(storeId, rawDraftId);
+    res.json({ ok: true });
+  });
+  app.get("/api/checkout-drafts", async (req, res) => {
+    const access = await verifyStoreAccess2(req, req.query.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error, drafts: [] });
+      return;
+    }
+    const drafts = listAbandonedDrafts(access.storeId);
+    res.json({ ok: true, drafts });
+  });
+  app.post("/api/checkout-drafts/dismiss", async (req, res) => {
+    const body = req.body;
+    const access = await verifyStoreAccess2(req, body?.storeId, false);
+    if (!access.ok) {
+      res.status(access.status).json({ ok: false, error: access.error });
+      return;
+    }
+    const rawDraftId = typeof body?.draftId === "string" ? body.draftId.trim() : "";
+    if (!isValidDraftId(rawDraftId)) {
+      res.status(400).json({ ok: false, error: "Invalid draftId." });
+      return;
+    }
+    removeAbandonedDraft(access.storeId, rawDraftId);
+    res.json({ ok: true });
+  });
+}
+
 // server/routes/socialConnectRoutes.ts
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 var UNIFIED_META_SCOPES = [
   "pages_show_list",
   "pages_messaging",
@@ -3570,9 +5875,9 @@ function registerSocialConnectRoutes(app, deps) {
         }
       }
       const phones = Array.from(phoneMap.values());
-      const pageSessionId = crypto4.randomBytes(32).toString("hex");
+      const pageSessionId = crypto5.randomBytes(32).toString("hex");
       saveOAuthSession(pageSessionId, { uid, storeId, userAccessToken, pages });
-      const waSessionId = crypto4.randomBytes(32).toString("hex");
+      const waSessionId = crypto5.randomBytes(32).toString("hex");
       saveWaOAuthSession(waSessionId, { uid, storeId, userAccessToken, phones });
       let connectedStorePage = null;
       let sealedMetaConnection = null;
@@ -3725,8 +6030,26 @@ function registerSocialConnectRoutes(app, deps) {
       return;
     }
     if (oauthErr || !code) {
+      if (state) {
+        savePendingOAuthCallback(state, {
+          uid: stateCheck.uid,
+          storeId: stateCheck.storeId,
+          flow: "meta",
+          exchangeSecretHash: stateCheck.exchangeSecretHash,
+          error: oauthErr || "Meta sign-in was cancelled."
+        });
+      }
       res.status(400).send(renderOAuthCallbackHtml(false, oauthErr || "Meta sign-in was cancelled.", "meta"));
       return;
+    }
+    if (state) {
+      savePendingOAuthCallback(state, {
+        uid: stateCheck.uid,
+        storeId: stateCheck.storeId,
+        flow: "meta",
+        exchangeSecretHash: stateCheck.exchangeSecretHash,
+        inProgress: true
+      });
     }
     const result = await completeUnifiedMetaExchange({
       code,
@@ -3734,6 +6057,15 @@ function registerSocialConnectRoutes(app, deps) {
       storeId: stateCheck.storeId
     });
     if (!result.ok) {
+      if (state) {
+        savePendingOAuthCallback(state, {
+          uid: stateCheck.uid,
+          storeId: stateCheck.storeId,
+          flow: "meta",
+          exchangeSecretHash: stateCheck.exchangeSecretHash,
+          error: result.error
+        });
+      }
       res.status(result.status).send(renderOAuthCallbackHtml(false, result.error, "meta"));
       return;
     }
@@ -3742,6 +6074,8 @@ function registerSocialConnectRoutes(app, deps) {
         uid: stateCheck.uid,
         storeId: stateCheck.storeId,
         flow: "meta",
+        exchangeSecretHash: stateCheck.exchangeSecretHash,
+        inProgress: false,
         completed: true
       });
     }
@@ -4048,6 +6382,41 @@ function registerSocialConnectRoutes(app, deps) {
   });
 }
 
+// src/utils/shippingThreshold.ts
+function normalizeFreeShippingThreshold(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(1e6, Math.round(num * 100) / 100);
+}
+function computeEffectiveShippingFee(input) {
+  const insideFee = Math.max(0, Number(input.insideFee) || 0);
+  const outsideFee = Math.max(0, Number(input.outsideFee) || 0);
+  const subtotal = Math.max(0, Number(input.subtotal) || 0);
+  const threshold = normalizeFreeShippingThreshold(input.freeShippingThreshold);
+  const baseFee = input.deliveryZone === "pickup" ? 0 : input.deliveryZone === "outside_valley" ? outsideFee : insideFee;
+  if (input.deliveryZone === "pickup") {
+    return {
+      baseFee: 0,
+      effectiveFee: 0,
+      freeByThreshold: false,
+      threshold,
+      remainingForFree: 0,
+      progressPct: 100
+    };
+  }
+  const freeByThreshold = threshold > 0 && baseFee > 0 && subtotal >= threshold;
+  const remainingForFree = threshold > 0 ? Math.max(0, threshold - subtotal) : 0;
+  const progressPct = threshold > 0 ? Math.max(0, Math.min(100, Math.round(subtotal / threshold * 100))) : 0;
+  return {
+    baseFee,
+    effectiveFee: freeByThreshold ? 0 : baseFee,
+    freeByThreshold,
+    threshold,
+    remainingForFree,
+    progressPct
+  };
+}
+
 // server/utils/instagramComments.ts
 function cleanIgUsername(raw) {
   return (raw || "").replace(/^@/, "").trim();
@@ -4340,7 +6709,7 @@ async function fetchMetaConversationsMessages(params) {
   ] : [
     "id,updated_time,participants{id,name},messages.limit(10){id,message,from{id,name},created_time,attachments{mime_type,name},sticker}",
     "id,updated_time,participants{id,name},messages.limit(10){id,message,from{id,name},created_time}",
-    "id,updated_time,messages.limit(10){id,message,from,created_time}"
+    "id,updated_time,participants,messages.limit(10){id,message,from,created_time}"
   ];
   let convList = [];
   let succeeded = false;
@@ -4570,6 +6939,19 @@ function pushStoreWebhookEvent(normalized) {
     pendingList.shift();
   }
   pendingWebhookEventsByStore.set(normalized.storeId, pendingList);
+  if (!normalized.autoReplied) {
+    void sendStorePushNotification(
+      normalized.storeId,
+      buildIncomingMessagePushPayload({
+        channel: normalized.channel,
+        sourceType: normalized.sourceType,
+        senderName: normalized.senderName,
+        text: normalized.text
+      })
+    ).catch((err) => {
+      console.warn("[WebPush] Inbound event push warning:", err);
+    });
+  }
 }
 function checkStoreAiRateLimit(storeId) {
   const now = Date.now();
@@ -4703,42 +7085,88 @@ async function fetchExternalImageSafely(rawUrl) {
     return null;
   }
 }
-async function lookupMetaSenderName(senderId, channel, entityId) {
+async function lookupMetaSenderName(senderId, channel, entityId, commentId) {
   const fallback = channel === "instagram" ? `Instagram Shopper (${senderId.slice(-4)})` : `Facebook Shopper (${senderId.slice(-4)})`;
-  const pageToken = resolveMetaPageTokenByEntityId(entityId);
+  const pageToken = resolveMetaPageTokenByEntityId(entityId, channel);
   if (!pageToken || !/^[a-zA-Z0-9_-]+$/.test(senderId)) {
     return fallback;
   }
+  const pickFbName = (data) => {
+    const full = typeof data.name === "string" ? data.name.trim() : "";
+    if (full) return full.slice(0, 90);
+    const composed = `${data.first_name ?? ""} ${data.last_name ?? ""}`.trim();
+    return composed ? composed.slice(0, 90) : "";
+  };
   try {
-    const url = new URL(`${META_GRAPH_BASE_URL}/${encodeURIComponent(senderId)}`);
-    url.searchParams.set("fields", "name,username");
-    url.searchParams.set("access_token", pageToken);
-    const resp = await fetch(url.toString());
-    if (resp.ok) {
-      const data = await resp.json();
-      if (typeof data.name === "string" && data.name.trim()) {
-        return data.name.trim().slice(0, 90);
+    if (channel === "instagram") {
+      for (const fields of ["name,username", "username"]) {
+        const url = new URL(`${META_GRAPH_BASE_URL}/${encodeURIComponent(senderId)}`);
+        url.searchParams.set("fields", fields);
+        url.searchParams.set("access_token", pageToken);
+        const resp = await fetch(url.toString());
+        if (resp.ok) {
+          const data = await resp.json();
+          if (typeof data.name === "string" && data.name.trim()) {
+            return data.name.trim().slice(0, 90);
+          }
+          if (typeof data.username === "string" && data.username.trim()) {
+            return `@${data.username.replace(/^@/, "").trim().slice(0, 75)}`;
+          }
+        }
       }
-      if (typeof data.username === "string" && data.username.trim()) {
-        return `@${data.username.trim().slice(0, 75)}`;
+    } else {
+      for (const fields of ["first_name,last_name,name", "name"]) {
+        const url = new URL(`${META_GRAPH_BASE_URL}/${encodeURIComponent(senderId)}`);
+        url.searchParams.set("fields", fields);
+        url.searchParams.set("access_token", pageToken);
+        const resp = await fetch(url.toString());
+        if (resp.ok) {
+          const data = await resp.json();
+          const resolved = pickFbName(data);
+          if (resolved) return resolved;
+        }
+      }
+      if (commentId && /^[a-zA-Z0-9_-]+$/.test(commentId) && commentId !== senderId) {
+        const cUrl = new URL(`${META_GRAPH_BASE_URL}/${encodeURIComponent(commentId)}`);
+        cUrl.searchParams.set("fields", "from{id,name}");
+        cUrl.searchParams.set("access_token", pageToken);
+        const cRes = await fetch(cUrl.toString());
+        if (cRes.ok) {
+          const cData = await cRes.json();
+          if (typeof cData.from?.name === "string" && cData.from.name.trim()) {
+            return cData.from.name.trim().slice(0, 90);
+          }
+        }
       }
     }
-    if (channel === "facebook" && entityId && /^[a-zA-Z0-9_-]+$/.test(entityId)) {
-      const convUrl = new URL(
-        `${META_GRAPH_BASE_URL}/${encodeURIComponent(entityId)}/conversations`
-      );
-      convUrl.searchParams.set("platform", "messenger");
-      convUrl.searchParams.set("user_id", senderId);
-      convUrl.searchParams.set("fields", "participants");
-      convUrl.searchParams.set("access_token", pageToken);
-      const convRes = await fetch(convUrl.toString());
-      if (convRes.ok) {
-        const convJson = await convRes.json();
-        const match = convJson.data?.[0]?.participants?.data?.find(
-          (p) => p.id === senderId && typeof p.name === "string" && p.name.trim()
+    const convPageId = channel === "instagram" ? resolveMetaPageId(void 0, entityId, "instagram") || entityId : entityId;
+    if (convPageId && /^[a-zA-Z0-9_-]+$/.test(convPageId)) {
+      const platform = channel === "instagram" ? "instagram" : "messenger";
+      const participantFields = channel === "instagram" ? "participants{id,name,username}" : "participants";
+      for (const withUserFilter of [true, false]) {
+        const convUrl = new URL(
+          `${META_GRAPH_BASE_URL}/${encodeURIComponent(convPageId)}/conversations`
         );
-        if (match?.name) {
-          return match.name.trim().slice(0, 90);
+        convUrl.searchParams.set("platform", platform);
+        if (withUserFilter) {
+          convUrl.searchParams.set("user_id", senderId);
+        } else {
+          convUrl.searchParams.set("limit", "15");
+        }
+        convUrl.searchParams.set("fields", participantFields);
+        convUrl.searchParams.set("access_token", pageToken);
+        const convRes = await fetch(convUrl.toString());
+        if (!convRes.ok) continue;
+        const convJson = await convRes.json();
+        for (const conv of convJson.data ?? []) {
+          const match = conv.participants?.data?.find((p) => p.id === senderId);
+          if (!match) continue;
+          if (typeof match.name === "string" && match.name.trim()) {
+            return match.name.trim().slice(0, 90);
+          }
+          if (typeof match.username === "string" && match.username.trim()) {
+            return `@${match.username.replace(/^@/, "").trim().slice(0, 75)}`;
+          }
         }
       }
     }
@@ -4751,8 +7179,22 @@ async function dispatchMetaGraphMessage(params) {
   const url = new URL(`${META_GRAPH_BASE_URL}/${endpointNode}/messages`);
   url.searchParams.set("access_token", params.pageToken);
   const isCommentReply = Boolean(params.commentId?.trim());
+  const cleanRecipientId = normalizeMetaRecipientId(params.recipientId);
+  if (!isCommentReply && !isValidMetaRecipientId(cleanRecipientId)) {
+    const translated = translateMetaGraphError({
+      code: 100,
+      message: "Param recipient[id] must be a valid ID string",
+      isCommentReply: false
+    });
+    return {
+      ok: false,
+      statusCode: 400,
+      errorCode: 100,
+      error: formatMetaErrorMessage(translated)
+    };
+  }
   const clampedText = clampMetaMessageText(params.text, params.channel, "dm");
-  const recipientObj = isCommentReply ? { comment_id: params.commentId.trim() } : { id: (params.recipientId ?? "").trim() };
+  const recipientObj = isCommentReply ? { comment_id: params.commentId.trim() } : { id: cleanRecipientId };
   const payloadBody = isCommentReply ? {
     recipient: recipientObj,
     message: { text: clampedText }
@@ -4790,14 +7232,14 @@ async function dispatchMetaGraphMessage(params) {
   }
   let imageAttached = false;
   let imageNotice;
-  if (params.imageUrl && params.recipientId?.trim() && !isCommentReply) {
+  if (params.imageUrl && cleanRecipientId && !isCommentReply) {
     try {
       const imgResp = await fetch(url.toString(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           messaging_type: "RESPONSE",
-          recipient: { id: params.recipientId.trim() },
+          recipient: { id: cleanRecipientId },
           message: {
             attachment: {
               type: "image",
@@ -5170,6 +7612,9 @@ async function startServer() {
   });
   registerMediaAndQrRoutes(app, { verifyStoreAccess, getAppUrl });
   registerPathaoRoutes(app, { verifyStoreAccess });
+  registerCourierRoutes(app, { verifyStoreAccess });
+  registerPushRoutes(app, { verifyStoreAccess });
+  registerCheckoutDraftRoutes(app, { verifyStoreAccess });
   app.get("/api/whatsapp/status", async (req, res) => {
     const access = await verifyStoreAccess(req, req.query.storeId, false);
     if (!access.ok) {
@@ -5555,10 +8000,37 @@ async function startServer() {
       res.status(400).json({ ok: false, error: "Missing sealed eSewa gateway config." });
       return;
     }
-    const cfg = unsealConnectedEsewa(sealedToken);
+    let cfg = unsealConnectedEsewa(sealedToken);
+    let reSealedConnection = null;
     if (!cfg) {
-      res.status(400).json({
+      const reqProductCode = typeof body?.productCode === "string" ? body.productCode.trim() : "";
+      const reqEnv = body?.env === "live" ? "live" : "sandbox";
+      if (reqEnv === "sandbox" && reqProductCode === ESEWA_SANDBOX_PRODUCT_CODE) {
+        cfg = {
+          env: "sandbox",
+          productCode: ESEWA_SANDBOX_PRODUCT_CODE,
+          secretKey: ESEWA_SANDBOX_SECRET_KEY
+        };
+        reSealedConnection = sealConnectedEsewa(cfg) || null;
+      } else {
+        const storefrontDoc = await fetchPublicFirestoreDoc(
+          `stores/${encodeURIComponent(access.storeId)}/public/storefront`
+        ).catch(() => null);
+        const publicCode = typeof storefrontDoc?.esewaProductCode === "string" ? storefrontDoc.esewaProductCode.trim() : "";
+        if (storefrontDoc?.esewaEnabled === true && storefrontDoc?.esewaEnv !== "live" && (!publicCode || publicCode === ESEWA_SANDBOX_PRODUCT_CODE)) {
+          cfg = {
+            env: "sandbox",
+            productCode: ESEWA_SANDBOX_PRODUCT_CODE,
+            secretKey: ESEWA_SANDBOX_SECRET_KEY
+          };
+          reSealedConnection = sealConnectedEsewa(cfg) || null;
+        }
+      }
+    }
+    if (!cfg) {
+      res.json({
         ok: false,
+        configured: false,
         keyMismatch: true,
         error: "Saved eSewa credentials could not be unlocked. Re-save your eSewa settings."
       });
@@ -5569,7 +8041,8 @@ async function startServer() {
       ok: true,
       configured: true,
       env: cfg.env,
-      productCode: cfg.productCode
+      productCode: cfg.productCode,
+      ...reSealedConnection ? { sealedConnection: reSealedConnection } : {}
     });
   });
   app.post("/api/esewa/disconnect", async (req, res) => {
@@ -5657,7 +8130,14 @@ async function startServer() {
       0,
       Number(storefrontDoc.outsideValleyShippingFee ?? storefrontDoc.shippingFee ?? 0)
     );
-    const shippingFee = deliveryZone === "pickup" ? 0 : deliveryZone === "outside_valley" ? outsideFee : insideFee;
+    const shippingCalc = computeEffectiveShippingFee({
+      deliveryZone,
+      insideFee,
+      outsideFee,
+      subtotal: unitPrice * qty,
+      freeShippingThreshold: Number(storefrontDoc.freeShippingThreshold ?? 0)
+    });
+    const shippingFee = shippingCalc.effectiveFee;
     const amountCents = Math.round(unitPrice * qty * 100);
     const deliveryCents = Math.round(shippingFee * 100);
     const totalCents = amountCents + deliveryCents;
@@ -5669,10 +8149,10 @@ async function startServer() {
     const deliveryStr = formatEsewaCents(deliveryCents);
     const totalAmountStr = formatEsewaCents(totalCents);
     const totalNum = totalCents / 100;
-    const transactionUuid = `ESW-${Date.now()}-${crypto5.randomBytes(3).toString("hex")}`;
+    const transactionUuid = `ESW-${Date.now()}-${crypto6.randomBytes(3).toString("hex")}`;
     const signedFieldNames = "total_amount,transaction_uuid,product_code";
     const message = `total_amount=${totalAmountStr},transaction_uuid=${transactionUuid},product_code=${esewaCfg.productCode}`;
-    const signature = crypto5.createHmac("sha256", esewaCfg.secretKey).update(message).digest("base64");
+    const signature = crypto6.createHmac("sha256", esewaCfg.secretKey).update(message).digest("base64");
     const safeBaseOrigin = resolveCheckoutReturnOrigin(req);
     const returnBase = `${safeBaseOrigin.replace(/\/+$/, "")}/buy/${encodeURIComponent(storeId)}/${encodeURIComponent(productId)}`;
     const successUrl = `${returnBase}?esewa=success`;
@@ -5810,10 +8290,10 @@ async function startServer() {
     if (signedFieldsRaw && signatureRaw) {
       const fieldNames = signedFieldsRaw.split(",").map((s) => s.trim()).filter(Boolean);
       const sigMessage = fieldNames.map((name) => `${name}=${String(decoded[name] ?? "")}`).join(",");
-      const expectedSig = crypto5.createHmac("sha256", esewaCfg.secretKey).update(sigMessage).digest("base64");
+      const expectedSig = crypto6.createHmac("sha256", esewaCfg.secretKey).update(sigMessage).digest("base64");
       const a = Buffer.from(expectedSig, "utf8");
       const b = Buffer.from(signatureRaw, "utf8");
-      if (a.length !== b.length || !crypto5.timingSafeEqual(a, b)) {
+      if (a.length !== b.length || !crypto6.timingSafeEqual(a, b)) {
         res.status(400).json({
           ok: false,
           verified: false,
@@ -6124,8 +8604,9 @@ async function startServer() {
     }
     const cfg = unsealConnectedKhalti(sealedToken);
     if (!cfg) {
-      res.status(400).json({
+      res.json({
         ok: false,
+        configured: false,
         keyMismatch: true,
         error: "Saved Khalti credentials could not be unlocked. Re-save your Khalti settings."
       });
@@ -6218,7 +8699,14 @@ async function startServer() {
       0,
       Number(storefrontDoc.outsideValleyShippingFee ?? storefrontDoc.shippingFee ?? 0)
     );
-    const shippingFee = deliveryZone === "pickup" ? 0 : deliveryZone === "outside_valley" ? outsideFee : insideFee;
+    const shippingCalc = computeEffectiveShippingFee({
+      deliveryZone,
+      insideFee,
+      outsideFee,
+      subtotal: unitPrice * qty,
+      freeShippingThreshold: Number(storefrontDoc.freeShippingThreshold ?? 0)
+    });
+    const shippingFee = shippingCalc.effectiveFee;
     const totalCents = Math.round(unitPrice * qty * 100) + Math.round(shippingFee * 100);
     if (totalCents < 1e3) {
       res.status(400).json({
@@ -6228,7 +8716,7 @@ async function startServer() {
       return;
     }
     const totalNum = totalCents / 100;
-    const purchaseOrderId = `KHT-${Date.now()}-${crypto5.randomBytes(3).toString("hex")}`;
+    const purchaseOrderId = `KHT-${Date.now()}-${crypto6.randomBytes(3).toString("hex")}`;
     const productName = String(productDoc.name || "Order Item").trim().slice(0, 120);
     const productSku = typeof productDoc.sku === "string" ? productDoc.sku.trim().slice(0, 40) : void 0;
     const currency = String(storefrontDoc.currency || "NPR");
@@ -6484,10 +8972,10 @@ async function startServer() {
       return;
     }
     const [encodedSig, payloadPart] = signedRequest.split(".", 2);
-    const expectedSig = crypto5.createHmac("sha256", appSecret).update(payloadPart).digest("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const expectedSig = crypto6.createHmac("sha256", appSecret).update(payloadPart).digest("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     const actualBuf = Buffer.from(encodedSig, "utf8");
     const expectedBuf = Buffer.from(expectedSig, "utf8");
-    if (actualBuf.length !== expectedBuf.length || !crypto5.timingSafeEqual(actualBuf, expectedBuf)) {
+    if (actualBuf.length !== expectedBuf.length || !crypto6.timingSafeEqual(actualBuf, expectedBuf)) {
       res.status(403).json({ error: "Invalid signed_request signature." });
       return;
     }
@@ -6500,7 +8988,7 @@ async function startServer() {
       res.status(400).json({ error: "Malformed signed_request JSON." });
       return;
     }
-    const confirmationCode = `del_${crypto5.randomBytes(8).toString("hex")}`;
+    const confirmationCode = `del_${crypto6.randomBytes(8).toString("hex")}`;
     let channelDisconnected = false;
     if (metaUserId) {
       const matchedStoreId = resolveStoreIdByEntityId(metaUserId);
@@ -6952,10 +9440,13 @@ async function startServer() {
       });
       return;
     }
-    const recipientId = typeof body?.recipientId === "string" ? body.recipientId : "";
-    const commentId = typeof body?.commentId === "string" ? body.commentId : "";
-    const hasRecipient = /^[a-zA-Z0-9_:-]{3,160}$/.test(recipientId);
+    const recipientId = normalizeMetaRecipientId(
+      typeof body?.recipientId === "string" ? body.recipientId : ""
+    );
+    const commentId = typeof body?.commentId === "string" ? body.commentId.trim() : "";
+    const hasRecipient = /^[a-zA-Z0-9_.:-]{3,160}$/.test(recipientId);
     const hasComment = /^[a-zA-Z0-9_:-]{3,160}$/.test(commentId);
+    const canSendDirectDm = isValidMetaRecipientId(recipientId) && !isSyntheticIgRecipientId(channel, recipientId);
     if (!hasRecipient && !hasComment || typeof body.text !== "string" || !body.text.trim()) {
       res.status(400).json({ error: "Invalid recipientId/commentId or message text." });
       return;
@@ -7018,14 +9509,14 @@ async function startServer() {
       if (replyMode === "both") {
         const pageId2 = resolveMetaPageId(storeId, sourcePageId, channel);
         const targetCommentId = hasComment ? commentId : hasRecipient ? peekSenderCommentId(storeId, channel, recipientId) : void 0;
-        const syntheticIgRecipient2 = isSyntheticIgRecipientId(channel, recipientId);
+        const missingDmIdMsg = channel === "instagram" ? "No comment ID or Instagram messaging ID available for this commenter yet." : "No comment ID or valid Facebook Messenger ID available for this contact yet.";
         const [dmRes, pubRes] = await Promise.all([
-          !targetCommentId && syntheticIgRecipient2 ? Promise.resolve({
+          !targetCommentId && !canSendDirectDm ? Promise.resolve({
             ok: false,
             statusCode: 400,
             errorCode: void 0,
             messageId: null,
-            error: "No comment ID or Instagram messaging ID available for this commenter yet."
+            error: missingDmIdMsg
           }) : dispatchMetaGraphMessage({
             pageToken,
             channel,
@@ -7048,8 +9539,8 @@ async function startServer() {
           })
         ]);
         if (!dmRes.ok && !pubRes.ok) {
-          const commentAlreadyReplied2 = dmRes.errorCode === 10900;
-          if (commentAlreadyReplied2 && hasRecipient) {
+          const commentPrivateReplyBlocked = dmRes.errorCode === 10900 || dmRes.errorCode === 10903;
+          if (commentPrivateReplyBlocked && hasRecipient) {
             clearSenderCommentId(storeId, channel, recipientId);
           }
           const combinedErr = dmRes.error || pubRes.error || "Meta declined both DM and public comment reply.";
@@ -7057,13 +9548,14 @@ async function startServer() {
           res.status(dmRes.statusCode).json({
             deliveredToMeta: false,
             errorCode: dmRes.errorCode,
-            commentAlreadyReplied: commentAlreadyReplied2,
+            commentAlreadyReplied: dmRes.errorCode === 10900,
             error: combinedErr
           });
           return;
         }
         const dmCommentAlreadyReplied = dmRes.errorCode === 10900;
-        if ((dmRes.ok || dmCommentAlreadyReplied) && targetCommentId && hasRecipient) {
+        const dmCommentBlocked = dmRes.errorCode === 10900 || dmRes.errorCode === 10903;
+        if ((dmRes.ok || dmCommentBlocked) && targetCommentId && hasRecipient) {
           clearSenderCommentId(storeId, channel, recipientId);
         }
         const partialNotice = dmRes.ok && !pubRes.ok ? `Private DM sent, but public comment reply failed: ${pubRes.error}` : !dmRes.ok && pubRes.ok ? `Public comment posted, but Private DM failed: ${dmRes.error}` : void 0;
@@ -7078,15 +9570,14 @@ async function startServer() {
         return;
       }
       const pageId = resolveMetaPageId(storeId, sourcePageId, channel);
-      const syntheticIgRecipient = isSyntheticIgRecipientId(channel, recipientId);
       const resolvedPendingCommentId = !hasComment && hasRecipient ? peekSenderCommentId(storeId, channel, recipientId) : void 0;
       const effectiveCommentId = hasComment ? commentId : resolvedPendingCommentId;
       let usedCommentPrivateReply = Boolean(effectiveCommentId);
       let commentAlreadyReplied = false;
-      if (!effectiveCommentId && syntheticIgRecipient) {
+      if (!effectiveCommentId && !canSendDirectDm) {
         res.status(400).json({
           deliveredToMeta: false,
-          error: "Instagram did not share a direct-message ID for this commenter yet. Ask them to DM your account first, or reply publicly under their comment."
+          error: channel === "instagram" ? "Instagram did not share a direct-message ID for this commenter yet. Ask them to DM your account first, or reply publicly under their comment." : "This Facebook contact does not have a valid Messenger ID yet. Ask them to message your Page first, or reply publicly under their comment."
         });
         return;
       }
@@ -7099,11 +9590,11 @@ async function startServer() {
         text: body.text,
         imageUrl: effectiveCommentId ? null : safeImageUrl
       });
-      if (!result.ok && effectiveCommentId && result.errorCode === 10900) {
-        commentAlreadyReplied = true;
+      if (!result.ok && effectiveCommentId && (result.errorCode === 10900 || result.errorCode === 10903)) {
+        commentAlreadyReplied = result.errorCode === 10900;
         if (hasRecipient) {
           clearSenderCommentId(storeId, channel, recipientId);
-          if (!syntheticIgRecipient) {
+          if (canSendDirectDm) {
             const dmFallback = await dispatchMetaGraphMessage({
               pageToken,
               channel,
@@ -7762,7 +10253,7 @@ async function startServer() {
               const senderId = fromId || c.id;
               let senderName = fromName.slice(0, 90);
               if (!senderName && fromId) {
-                senderName = await lookupMetaSenderName(fromId, "facebook", pageId);
+                senderName = await lookupMetaSenderName(fromId, "facebook", pageId, c.id);
               }
               if (!senderName) {
                 senderName = `Facebook Shopper (${senderId.slice(-4)})`;
@@ -8563,7 +11054,7 @@ async function startServer() {
                   for (const [k, v] of tempSocialMediaStore.entries()) {
                     if (v.expiresAt <= now) tempSocialMediaStore.delete(k);
                   }
-                  tempMediaToken = crypto5.randomBytes(16).toString("hex");
+                  tempMediaToken = crypto6.randomBytes(16).toString("hex");
                   tempSocialMediaStore.set(tempMediaToken, {
                     buf: uploadedImage.buf,
                     mime: uploadedImage.mime,
@@ -8780,10 +11271,10 @@ async function startServer() {
       res.status(401).json({ error: "Missing webhook signature." });
       return false;
     }
-    const expectedHash = "sha256=" + crypto5.createHmac("sha256", appSecret).update(rawBody).digest("hex");
+    const expectedHash = "sha256=" + crypto6.createHmac("sha256", appSecret).update(rawBody).digest("hex");
     const sigBuf = Buffer.from(signatureHeader.trim());
     const expBuf = Buffer.from(expectedHash);
-    if (sigBuf.length !== expBuf.length || !crypto5.timingSafeEqual(sigBuf, expBuf)) {
+    if (sigBuf.length !== expBuf.length || !crypto6.timingSafeEqual(sigBuf, expBuf)) {
       globalVerifyDiagnostic = {
         at: (/* @__PURE__ */ new Date()).toISOString(),
         status: "rejected",
@@ -9012,7 +11503,7 @@ async function startServer() {
               const dedupKey = `${targetStoreId}:${rawEventId}`;
               if (markWebhookEventSeen(dedupKey)) continue;
               const senderNameFromPayload = val.from?.name || val.sender_name || (val.from?.username ? `@${val.from.username}` : "");
-              const senderName = senderNameFromPayload.trim().slice(0, 90) || await lookupMetaSenderName(senderId, channel, entryEntityId);
+              const senderName = senderNameFromPayload.trim().slice(0, 90) || await lookupMetaSenderName(senderId, channel, entryEntityId, rawCommentId);
               if (rawCommentId) {
                 rememberSenderCommentId(targetStoreId, channel, senderId, rawCommentId);
               }
@@ -9103,7 +11594,7 @@ async function startServer() {
                       stats.notes.push(
                         `Auto-reply (${matchResult.primaryTopic}${skuSuffix}) sent to ${senderName}`
                       );
-                      if (dmRes?.ok || dmRes?.errorCode === 10900) {
+                      if (dmRes?.ok || dmRes?.errorCode === 10900 || dmRes?.errorCode === 10903) {
                         clearSenderCommentId(targetStoreId, channel, senderId);
                       }
                       if (dmRes?.ok && pubPromise && !pubRes?.ok) {
@@ -9414,7 +11905,20 @@ Draft the next reply from the Seller to ${body.customerName}, classify the custo
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
+      plugins: [
+        {
+          name: "disable-hmr-ws-in-middleware",
+          enforce: "post",
+          transform(code, id) {
+            if (!id.includes("vite/dist/client/client.mjs") && !id.includes("@vite/client")) {
+              return null;
+            }
+            const patched = code.replace("transport.connect(createHMRHandler(handleMessage));", "void 0;").replace("setupForwardConsoleHandler(transport, forwardConsole);", "void 0;");
+            return patched === code ? null : { code: patched, map: null };
+          }
+        }
+      ],
       appType: "spa"
     });
     app.use(vite.middlewares);

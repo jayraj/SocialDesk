@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  Copy,
   Edit3,
   ExternalLink,
   Facebook,
@@ -278,7 +279,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [modalImageBroken, setModalImageBroken] = useState(false);
   const [active, setActive] = useState(true);
   const [savingProduct, setSavingProduct] = useState(false);
-  const [updatingStockId, setUpdatingStockId] = useState<string | null>(null);
+  const [optimisticStocks, setOptimisticStocks] = useState<Record<string, number>>({});
+  const pendingStockTargetRef = useRef<Record<string, number>>({});
+  const stockCommitTimersRef = useRef<Record<string, number>>({});
   const [brokenImgIds, setBrokenImgIds] = useState<Record<string, boolean>>({});
   const [brokenMediaIds, setBrokenMediaIds] = useState<Record<string, boolean>>({});
   const cleanedMediaRef = useRef<Set<string>>(new Set());
@@ -287,9 +290,17 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [fbPostsError, setFbPostsError] = useState<string | null>(null);
   const [fbPagePosts, setFbPagePosts] = useState<FacebookPagePhotoPost[]>([]);
   const [copiedLinkId, setCopiedLinkId] = useState<string | null>(null);
+  const [copiedPitchId, setCopiedPitchId] = useState<string | null>(null);
   const [copiedShopLink, setCopiedShopLink] = useState(false);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [mobileActionProduct, setMobileActionProduct] = useState<Product | null>(null);
+
+  useEffect(() => {
+    const timers = stockCommitTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((timerId) => window.clearTimeout(timerId));
+    };
+  }, []);
 
   const validMediaAssets = useMemo(
     () =>
@@ -372,6 +383,51 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     setCopiedShopLink(true);
     onShowToast('Shop storefront link copied. Share it in your bio or DMs.');
     window.setTimeout(() => setCopiedShopLink(false), 2000);
+  };
+
+  const buildProductSharePitch = (p: Product) => {
+    const url = buildProductCheckoutUrl({
+      origin: typeof window !== 'undefined' ? window.location.origin : '',
+      storeId,
+      productId: p.id,
+    });
+    const lines = [
+      `${p.name} — ${formatMoney(p.price, store.currency)}`,
+      ...(p.variants.length > 0 ? [`Options: ${p.variants.join(', ')}`] : []),
+      ...(p.colors && p.colors.length > 0 ? [`Colors: ${formatColorLabels(p.colors)}`] : []),
+      `Order here: ${url}`,
+    ];
+    return { url, text: lines.join('\n') };
+  };
+
+  const handleCopyProductPitch = (p: Product) => {
+    const { text } = buildProductSharePitch(p);
+    if (isOwner) void syncPublicStorefront(storeId, store);
+    void navigator.clipboard.writeText(text);
+    setCopiedPitchId(p.id);
+    onShowToast(`Copied pitch & link for ${p.name}`);
+    window.setTimeout(() => {
+      setCopiedPitchId((prev) => (prev === p.id ? null : prev));
+    }, 1800);
+  };
+
+  const handleShareProduct = async (p: Product) => {
+    const { url, text } = buildProductSharePitch(p);
+    if (isOwner) void syncPublicStorefront(storeId, store);
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title: p.name, text, url });
+        return;
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+      }
+    }
+    handleCopyProductPitch(p);
+  };
+
+  const getEffectiveStock = (p: Product): number => {
+    if (optimisticStocks[p.id] !== undefined) return optimisticStocks[p.id];
+    return Math.max(0, Math.round(Number(p.stock) || 0));
   };
 
   // Social Post Composer Modal
@@ -1112,39 +1168,69 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     }
   };
 
-  const handleStepStock = async (p: Product, delta: number) => {
-    if (!isOwner || updatingStockId) return;
-    const prevStock = Math.max(0, Math.round(Number(p.stock) || 0));
-    const nextStock = Math.max(0, Math.min(1000000, prevStock + delta));
-    if (nextStock === prevStock) return;
+  const handleStepStock = (p: Product, delta: number) => {
+    if (!isOwner) return;
+    const baseStock =
+      pendingStockTargetRef.current[p.id] ??
+      optimisticStocks[p.id] ??
+      Math.max(0, Math.round(Number(p.stock) || 0));
+    const nextStock = Math.max(0, Math.min(1000000, baseStock + delta));
+    if (nextStock === baseStock) return;
     const nextActive =
-      prevStock <= 0 && nextStock > 0
+      baseStock <= 0 && nextStock > 0
         ? true
         : nextStock <= 0
           ? false
           : Boolean(p.active);
+
     if (isDemo && onDemoStepStock) {
       onDemoStepStock(p.id, nextStock, nextActive);
-      if (prevStock <= 0 && nextStock > 0) {
+      if (baseStock <= 0 && nextStock > 0) {
         onShowToast(`${p.name} restocked (${nextStock}) and set Active.`);
       } else if (nextStock <= 0) {
         onShowToast(`${p.name} marked out of stock.`);
       }
       return;
     }
-    setUpdatingStockId(p.id);
-    try {
-      await adjustProductStock(storeId, p.id, nextStock, nextActive);
-      if (prevStock <= 0 && nextStock > 0) {
-        onShowToast(`${p.name} restocked (${nextStock}) and set Active.`);
-      } else if (nextStock <= 0) {
-        onShowToast(`${p.name} marked out of stock.`);
-      }
-    } catch {
-      onShowToast(`Could not update stock for ${p.name}.`);
-    } finally {
-      setUpdatingStockId(null);
+
+    pendingStockTargetRef.current[p.id] = nextStock;
+    setOptimisticStocks((prev) => ({ ...prev, [p.id]: nextStock }));
+    if (stockCommitTimersRef.current[p.id]) {
+      window.clearTimeout(stockCommitTimersRef.current[p.id]);
     }
+    const productName = p.name;
+    const productId = p.id;
+    const wasOutOfStock = baseStock <= 0;
+    stockCommitTimersRef.current[p.id] = window.setTimeout(async () => {
+      const targetStock = pendingStockTargetRef.current[productId];
+      delete stockCommitTimersRef.current[productId];
+      if (targetStock === undefined) return;
+      const targetActive =
+        wasOutOfStock && targetStock > 0
+          ? true
+          : targetStock <= 0
+            ? false
+            : Boolean(p.active);
+      try {
+        await adjustProductStock(storeId, productId, targetStock, targetActive);
+        if (wasOutOfStock && targetStock > 0) {
+          onShowToast(`${productName} restocked (${targetStock}) and set Active.`);
+        } else if (targetStock <= 0) {
+          onShowToast(`${productName} marked out of stock.`);
+        }
+      } catch {
+        onShowToast(`Could not update stock for ${productName}.`);
+      } finally {
+        if (pendingStockTargetRef.current[productId] === targetStock) {
+          delete pendingStockTargetRef.current[productId];
+          setOptimisticStocks((prev) => {
+            const next = { ...prev };
+            delete next[productId];
+            return next;
+          });
+        }
+      }
+    }, 260);
   };
 
   const handleSyncMetaCatalog = async () => {
@@ -1526,7 +1612,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             <>
               {/* Mobile Product Cards */}
               <div className="md:hidden divide-y divide-[#E2E8F0]">
-                {filteredProducts.map((p) => (
+                {filteredProducts.map((p) => {
+                  const effStock = getEffectiveStock(p);
+                  return (
                   <div key={p.id} className="p-4 space-y-3">
                     <div className="flex items-start gap-3">
                       {p.imageUrl && !brokenImgIds[p.id] ? (
@@ -1594,25 +1682,28 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                               <button
                                 type="button"
                                 aria-label={`Decrease stock for ${p.name}`}
-                                disabled={updatingStockId === p.id || p.stock <= 0}
-                                onClick={() => void handleStepStock(p, -1)}
+                                disabled={effStock <= 0}
+                                onClick={() => handleStepStock(p, -1)}
                                 className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:bg-[#F1F5F9] disabled:opacity-40"
                               >
                                 <Minus className="w-3.5 h-3.5" />
                               </button>
                               <span
                                 className={`min-w-[28px] text-center font-mono tabular-nums font-semibold ${
-                                  p.stock === 0 ? 'text-[#DC2626]' : 'text-[#0F172A]'
+                                  effStock === 0
+                                    ? 'text-[#DC2626]'
+                                    : effStock <= 5
+                                      ? 'text-[#D97706]'
+                                      : 'text-[#0F172A]'
                                 }`}
                               >
-                                {p.stock}
+                                {effStock}
                               </span>
                               <button
                                 type="button"
                                 aria-label={`Increase stock for ${p.name}`}
-                                disabled={updatingStockId === p.id}
-                                onClick={() => void handleStepStock(p, 1)}
-                                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:bg-[#F1F5F9] disabled:opacity-40"
+                                onClick={() => handleStepStock(p, 1)}
+                                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:bg-[#F1F5F9]"
                               >
                                 <Plus className="w-3.5 h-3.5" />
                               </button>
@@ -1620,16 +1711,22 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                           ) : (
                             <span
                               className={`font-mono tabular-nums font-semibold ${
-                                p.stock === 0 ? 'text-[#DC2626]' : 'text-[#334155]'
+                                effStock === 0 ? 'text-[#DC2626]' : 'text-[#334155]'
                               }`}
                             >
-                              Stock: {p.stock}
+                              Stock: {effStock}
                             </span>
                           )}
-                          {p.stock <= 0 ? (
+                          {effStock <= 0 ? (
                             <span className="font-semibold text-[#DC2626]">Out of stock</span>
                           ) : p.active ? (
-                            <span className="font-semibold text-[#16A34A]">Active</span>
+                            <span
+                              className={`font-semibold ${
+                                effStock <= 5 ? 'text-[#D97706]' : 'text-[#16A34A]'
+                              }`}
+                            >
+                              {effStock <= 5 ? `Low stock (${effStock})` : 'Active'}
+                            </span>
                           ) : (
                             <span className="inline-flex items-center gap-2 font-semibold text-[#D97706]">
                               <span>Paused</span>
@@ -1648,7 +1745,20 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 pt-0.5">
+                    <div className="flex items-center gap-1.5 pt-0.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyProductPitch(p)}
+                        className="flex-1 min-h-[44px] px-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] text-xs font-semibold text-[#1D4ED8] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                      >
+                        {copiedPitchId === p.id ? (
+                          <Check className="w-3.5 h-3.5 text-[#16A34A]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedPitchId === p.id ? 'Pitch Copied' : 'Copy Pitch'}</span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => {
@@ -1665,25 +1775,25 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                             setCopiedLinkId((prev) => (prev === p.id ? null : prev));
                           }, 1800);
                         }}
-                        className="flex-1 min-h-[44px] px-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] text-xs font-semibold text-[#1D4ED8] inline-flex items-center justify-center gap-1.5"
+                        className="min-h-[44px] px-3 rounded-lg border border-[#E2E8F0] bg-white text-xs font-semibold text-[#0F172A] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
                       >
                         {copiedLinkId === p.id ? (
                           <Check className="w-3.5 h-3.5 text-[#16A34A]" />
                         ) : (
-                          <Link2 className="w-3.5 h-3.5" />
+                          <Link2 className="w-3.5 h-3.5 text-[#475569]" />
                         )}
-                        <span>{copiedLinkId === p.id ? 'Copied' : 'Copy Link'}</span>
+                        <span>{copiedLinkId === p.id ? 'Copied' : 'Link'}</span>
                       </button>
 
                       {isOwner ? (
                         <>
                           <button
                             type="button"
-                            onClick={() => openEditProduct(p)}
-                            className="min-h-[44px] px-4 rounded-lg border border-[#E2E8F0] bg-white text-xs font-semibold text-[#0F172A] inline-flex items-center justify-center gap-1.5"
+                            onClick={() => openPublishModal(p)}
+                            className="min-h-[44px] px-3 rounded-lg border border-[#E2E8F0] bg-white text-xs font-semibold text-[#2563EB] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
                           >
-                            <Edit3 className="w-3.5 h-3.5" />
-                            <span>Edit</span>
+                            <Share2 className="w-3.5 h-3.5" />
+                            <span>Post</span>
                           </button>
                           <button
                             type="button"
@@ -1711,7 +1821,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
 
               {/* Desktop Table */}
@@ -1763,30 +1874,31 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                             {p.variants.length > 0 ? p.variants.join(', ') : 'Standard'}
                           </div>
                           {p.colors && p.colors.length > 0 && (
-                            <div
-                              className="mt-1 flex items-center gap-1"
-                              title={`Colors: ${formatColorLabels(p.colors)}`}
-                            >
+                            <div className="mt-1.5 flex items-center gap-1.5">
                               {p.colors.slice(0, 6).map((token) => {
                                 const c = parseColorToken(token);
                                 return (
                                   <span
                                     key={token}
                                     title={c.label}
-                                    className="w-2.5 h-2.5 rounded-full border border-[#CBD5E1] shrink-0"
+                                    aria-label={c.label}
+                                    className="group/swatch relative inline-flex items-center justify-center w-4 h-4 rounded-full border border-[#CBD5E1] ring-1 ring-black/5 shrink-0 cursor-default transition-transform hover:scale-110"
                                     style={{ backgroundColor: c.hex }}
-                                  />
+                                  >
+                                    <span className="pointer-events-none opacity-0 group-hover/swatch:opacity-100 transition-opacity duration-100 absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 z-20 px-2 py-0.5 rounded bg-[#0F172A] text-white text-[10px] font-medium whitespace-nowrap shadow-sm">
+                                      {c.label}
+                                    </span>
+                                  </span>
                                 );
                               })}
                               {p.colors.length > 6 && (
-                                <span className="text-[10px] font-mono text-[#64748B]">
+                                <span
+                                  title={formatColorLabels(p.colors.slice(6))}
+                                  className="text-[10px] font-mono text-[#64748B]"
+                                >
                                   +{p.colors.length - 6}
                                 </span>
                               )}
-                              <span className="text-[10px] text-[#64748B] truncate ml-0.5">
-                                {formatColorLabels(p.colors.slice(0, 2))}
-                                {p.colors.length > 2 ? ` +${p.colors.length - 2}` : ''}
-                              </span>
                             </div>
                           )}
                         </td>
@@ -1794,46 +1906,52 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                           {formatMoney(p.price, store.currency)}
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
-                          {isOwner ? (
-                            <div className="inline-flex items-center justify-end gap-1">
-                              <button
-                                type="button"
-                                aria-label={`Decrease stock for ${p.name}`}
-                                disabled={updatingStockId === p.id || p.stock <= 0}
-                                onClick={() => void handleStepStock(p, -1)}
-                                className="w-6 h-6 inline-flex items-center justify-center rounded border border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC] disabled:opacity-40"
-                              >
-                                <Minus className="w-3 h-3" />
-                              </button>
+                          {(() => {
+                            const effStock = getEffectiveStock(p);
+                            return isOwner ? (
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  aria-label={`Decrease stock for ${p.name}`}
+                                  disabled={effStock <= 0}
+                                  onClick={() => handleStepStock(p, -1)}
+                                  className="w-6 h-6 inline-flex items-center justify-center rounded border border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC] disabled:opacity-40"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <span
+                                  className={`min-w-[26px] text-center font-mono tabular-nums font-semibold ${
+                                    effStock === 0
+                                      ? 'text-[#DC2626]'
+                                      : effStock <= 5
+                                        ? 'text-[#D97706]'
+                                        : 'text-[#0F172A]'
+                                  }`}
+                                >
+                                  {effStock}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={`Increase stock for ${p.name}`}
+                                  onClick={() => handleStepStock(p, 1)}
+                                  className="w-6 h-6 inline-flex items-center justify-center rounded border border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC]"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
                               <span
-                                className={`min-w-[26px] text-center font-mono tabular-nums font-semibold ${
-                                  p.stock === 0 ? 'text-[#DC2626]' : 'text-[#0F172A]'
+                                className={`font-mono tabular-nums font-medium ${
+                                  effStock === 0 ? 'text-[#DC2626]' : 'text-[#0F172A]'
                                 }`}
                               >
-                                {p.stock}
+                                {effStock}
                               </span>
-                              <button
-                                type="button"
-                                aria-label={`Increase stock for ${p.name}`}
-                                disabled={updatingStockId === p.id}
-                                onClick={() => void handleStepStock(p, 1)}
-                                className="w-6 h-6 inline-flex items-center justify-center rounded border border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F8FAFC] disabled:opacity-40"
-                              >
-                                <Plus className="w-3 h-3" />
-                              </button>
-                            </div>
-                          ) : (
-                            <span
-                              className={`font-mono tabular-nums font-medium ${
-                                p.stock === 0 ? 'text-[#DC2626]' : 'text-[#0F172A]'
-                              }`}
-                            >
-                              {p.stock}
-                            </span>
-                          )}
+                            );
+                          })()}
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap">
-                          {p.stock <= 0 ? (
+                          {getEffectiveStock(p) <= 0 ? (
                             <span className="font-semibold text-[#DC2626]">Out of stock</span>
                           ) : p.active ? (
                             <span className="font-semibold text-[#16A34A]">Active</span>
@@ -1854,6 +1972,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyProductPitch(p)}
+                              title="Copy product pitch with price, options & checkout link"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#E2E8F0] bg-white text-[11px] font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+                            >
+                              {copiedPitchId === p.id ? (
+                                <Check className="w-3 h-3 text-[#16A34A]" />
+                              ) : (
+                                <Copy className="w-3 h-3 text-[#475569]" />
+                              )}
+                              <span>{copiedPitchId === p.id ? 'Copied' : 'Pitch'}</span>
+                            </button>
                             <button
                               type="button"
                               onClick={() => {
@@ -2089,6 +2220,22 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               </span>
               <span className="text-[11px] font-normal text-[#64748B]">Hosted link</span>
             </a>
+
+            <button
+              type="button"
+              onClick={() => {
+                const target = mobileActionProduct;
+                setMobileActionProduct(null);
+                void handleShareProduct(target);
+              }}
+              className="w-full min-h-[48px] px-4 rounded-xl border border-[#E2E8F0] bg-white text-xs font-semibold text-[#0F172A] flex items-center justify-between"
+            >
+              <span className="inline-flex items-center gap-2.5">
+                <Copy className="w-4 h-4 text-[#2563EB]" />
+                <span>Share Pitch &amp; Checkout Link</span>
+              </span>
+              <span className="text-[11px] font-normal text-[#64748B]">DM / WhatsApp</span>
+            </button>
 
             {isOwner && (
               <>
@@ -3107,6 +3254,29 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               <pre className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-[11px] font-sans text-[#0F172A] whitespace-pre-wrap leading-relaxed">
                 {composedPostPreview}
               </pre>
+            </div>
+
+            {/* Auto-Reply Comment Conversion Triggers */}
+            <div className="p-3 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] space-y-1">
+              <div className="font-semibold text-[#1E3A8A]">
+                Auto-Reply Comment Triggers
+              </div>
+              <p className="text-[11px] text-[#334155] leading-relaxed">
+                When buyers comment with{' '}
+                <span className="font-mono font-semibold text-[#0F172A]">pp</span>,{' '}
+                <span className="font-mono font-semibold text-[#0F172A]">price</span>,{' '}
+                <span className="font-mono font-semibold text-[#0F172A]">available</span>,{' '}
+                <span className="font-mono font-semibold text-[#0F172A]">order</span>
+                {(postSku || publishProduct.sku) ? (
+                  <>
+                    {' '}or{' '}
+                    <span className="font-mono font-semibold text-[#0F172A]">
+                      {postSku || publishProduct.sku}
+                    </span>
+                  </>
+                ) : null}
+                , SocialDesk automatically links this SKU and replies with price &amp; checkout details.
+              </p>
             </div>
 
             {publishError && (

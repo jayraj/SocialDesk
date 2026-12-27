@@ -50,7 +50,9 @@ service cloud.firestore {
     }
 
     function userEmailLower() {
-      return request.auth.token.email is string ? request.auth.token.email.lower() : '';
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
     }
 
     function isSuperAdmin() {
@@ -75,7 +77,7 @@ service cloud.firestore {
     function isValidCourierContacts(mapVal) {
       return mapVal is map
         && mapVal.size() <= 12
-        && (mapVal.keys().size() == 0 || (
+        && (mapVal.size() == 0 || (
           mapVal.keys()[0] is string
           && mapVal.keys()[0].size() >= 1
           && mapVal.keys()[0].size() <= 80
@@ -87,7 +89,7 @@ service cloud.firestore {
     // Validation Blueprints
     function isValidStoreProfile(data) {
       return data.keys().hasAll(['ownerId', 'storeName', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerEmail', 'ownerDisplayName', 'planTier', 'planStatus', 'trialEndsAt', 'planExpiresAt', 'claimedOnboardId', 'storeName', 'currency', 'shippingFee', 'outsideValleyShippingFee', 'codEnabled', 'shippingPolicy', 'shopLocation', 'shopMapUrl', 'panVatNumber', 'aiTone', 'assignmentMode', 'paymentLabel', 'paymentLinkUrl', 'paymentQrPayload', 'paymentInstructions', 'esewaEnabled', 'esewaEnv', 'esewaProductCode', 'khaltiEnabled', 'khaltiEnv', 'khaltiPublicKey', 'khaltiMerchantId', 'replyLanguage', 'commentTriggerEnabled', 'commentReplyMode', 'commentKeywords', 'commentAutoReplyTemplate', 'commentPriceKeywords', 'commentPriceTemplate', 'commentDeliveryKeywords', 'commentDeliveryTemplate', 'commentLocationKeywords', 'commentLocationTemplate', 'metaPageId', 'metaPageName', 'metaIgUsername', 'waPhoneNumberId', 'waDisplayPhone', 'defaultCourier', 'dispatcherPhone', 'courierContacts', 'enabledCouriers', 'pathaoEnabled', 'pathaoEnv', 'pathaoClientId', 'pathaoStoreId', 'pathaoUsername', 'setupCompleted', 'sampleSeeded', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerEmail', 'ownerDisplayName', 'planTier', 'planStatus', 'trialEndsAt', 'planExpiresAt', 'claimedOnboardId', 'storeName', 'currency', 'shippingFee', 'outsideValleyShippingFee', 'freeShippingThreshold', 'codEnabled', 'shippingPolicy', 'shopLocation', 'shopMapUrl', 'panVatNumber', 'aiTone', 'assignmentMode', 'paymentLabel', 'paymentLinkUrl', 'paymentQrPayload', 'paymentInstructions', 'esewaEnabled', 'esewaEnv', 'esewaProductCode', 'khaltiEnabled', 'khaltiEnv', 'khaltiPublicKey', 'khaltiMerchantId', 'replyLanguage', 'commentTriggerEnabled', 'commentReplyMode', 'commentKeywords', 'commentAutoReplyTemplate', 'commentPriceKeywords', 'commentPriceTemplate', 'commentDeliveryKeywords', 'commentDeliveryTemplate', 'commentLocationKeywords', 'commentLocationTemplate', 'metaPageId', 'metaPageName', 'metaIgUsername', 'waPhoneNumberId', 'waDisplayPhone', 'defaultCourier', 'dispatcherPhone', 'courierContacts', 'enabledCouriers', 'pathaoEnabled', 'pathaoEnv', 'pathaoClientId', 'pathaoStoreId', 'pathaoUsername', 'ncmEnabled', 'ncmEnv', 'ncmBranchName', 'ncmBranchCode', 'upayaEnabled', 'upayaEnv', 'upayaConnectedLabel', 'setupCompleted', 'sampleSeeded', 'createdAt', 'updatedAt'])
         && data.ownerId is string && isValidId(data.ownerId) && (data.ownerId == request.auth.uid || isSuperAdmin())
         && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 160))
         && (!('ownerDisplayName' in data) || (data.ownerDisplayName is string && data.ownerDisplayName.size() <= 80))
@@ -100,6 +102,7 @@ service cloud.firestore {
         && (!('currency' in data) || data.currency in ['USD', 'EUR', 'GBP', 'INR', 'NPR', 'PHP', 'SGD', 'AUD'])
         && (!('shippingFee' in data) || (data.shippingFee is number && data.shippingFee >= 0 && data.shippingFee <= 10000))
         && (!('outsideValleyShippingFee' in data) || (data.outsideValleyShippingFee is number && data.outsideValleyShippingFee >= 0 && data.outsideValleyShippingFee <= 10000))
+        && (!('freeShippingThreshold' in data) || (data.freeShippingThreshold is number && data.freeShippingThreshold >= 0 && data.freeShippingThreshold <= 1000000))
         && (!('codEnabled' in data) || data.codEnabled is bool)
         && (!('shippingPolicy' in data) || (data.shippingPolicy is string && data.shippingPolicy.size() <= 600))
         && (!('shopLocation' in data) || (data.shopLocation is string && data.shopLocation.size() <= 300))
@@ -143,6 +146,13 @@ service cloud.firestore {
         && (!('pathaoClientId' in data) || (data.pathaoClientId is string && data.pathaoClientId.size() <= 80))
         && (!('pathaoStoreId' in data) || (data.pathaoStoreId is string && data.pathaoStoreId.size() <= 80))
         && (!('pathaoUsername' in data) || (data.pathaoUsername is string && data.pathaoUsername.size() <= 160))
+        && (!('ncmEnabled' in data) || data.ncmEnabled is bool)
+        && (!('ncmEnv' in data) || data.ncmEnv in ['sandbox', 'live'])
+        && (!('ncmBranchName' in data) || (data.ncmBranchName is string && data.ncmBranchName.size() <= 120))
+        && (!('ncmBranchCode' in data) || (data.ncmBranchCode is string && data.ncmBranchCode.size() <= 80))
+        && (!('upayaEnabled' in data) || data.upayaEnabled is bool)
+        && (!('upayaEnv' in data) || data.upayaEnv in ['sandbox', 'live'])
+        && (!('upayaConnectedLabel' in data) || (data.upayaConnectedLabel is string && data.upayaConnectedLabel.size() <= 120))
         && (!('setupCompleted' in data) || data.setupCompleted is bool)
         && (!('sampleSeeded' in data) || data.sampleSeeded is bool)
         && (!('createdAt' in data) || data.createdAt is timestamp)
@@ -161,6 +171,7 @@ service cloud.firestore {
         && (!('currency' in affected) || data.currency in ['USD', 'EUR', 'GBP', 'INR', 'NPR', 'PHP', 'SGD', 'AUD'])
         && (!('shippingFee' in affected) || (data.shippingFee is number && data.shippingFee >= 0 && data.shippingFee <= 10000))
         && (!('outsideValleyShippingFee' in affected) || (data.outsideValleyShippingFee is number && data.outsideValleyShippingFee >= 0 && data.outsideValleyShippingFee <= 10000))
+        && (!('freeShippingThreshold' in affected) || (data.freeShippingThreshold is number && data.freeShippingThreshold >= 0 && data.freeShippingThreshold <= 1000000))
         && (!('codEnabled' in affected) || data.codEnabled is bool)
         && (!('shippingPolicy' in affected) || (data.shippingPolicy is string && data.shippingPolicy.size() <= 600))
         && (!('shopLocation' in affected) || (data.shopLocation is string && data.shopLocation.size() <= 300))
@@ -204,6 +215,13 @@ service cloud.firestore {
         && (!('pathaoClientId' in affected) || (data.pathaoClientId is string && data.pathaoClientId.size() <= 80))
         && (!('pathaoStoreId' in affected) || (data.pathaoStoreId is string && data.pathaoStoreId.size() <= 80))
         && (!('pathaoUsername' in affected) || (data.pathaoUsername is string && data.pathaoUsername.size() <= 160))
+        && (!('ncmEnabled' in affected) || data.ncmEnabled is bool)
+        && (!('ncmEnv' in affected) || data.ncmEnv in ['sandbox', 'live'])
+        && (!('ncmBranchName' in affected) || (data.ncmBranchName is string && data.ncmBranchName.size() <= 120))
+        && (!('ncmBranchCode' in affected) || (data.ncmBranchCode is string && data.ncmBranchCode.size() <= 80))
+        && (!('upayaEnabled' in affected) || data.upayaEnabled is bool)
+        && (!('upayaEnv' in affected) || data.upayaEnv in ['sandbox', 'live'])
+        && (!('upayaConnectedLabel' in affected) || (data.upayaConnectedLabel is string && data.upayaConnectedLabel.size() <= 120))
         && (!('setupCompleted' in affected) || data.setupCompleted is bool)
         && (!('sampleSeeded' in affected) || data.sampleSeeded is bool)
         && (!('createdAt' in affected) || data.createdAt is timestamp)
@@ -594,12 +612,13 @@ service cloud.firestore {
 
     function isValidPublicStorefront(data, storeId) {
       return data.keys().hasAll(['ownerId', 'storeName', 'currency', 'shippingFee', 'shippingPolicy', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'storeName', 'currency', 'shippingFee', 'outsideValleyShippingFee', 'codEnabled', 'shippingPolicy', 'shopLocation', 'shopMapUrl', 'paymentLabel', 'paymentLinkUrl', 'paymentQrPayload', 'paymentInstructions', 'esewaEnabled', 'esewaEnv', 'esewaProductCode', 'khaltiEnabled', 'khaltiEnv', 'khaltiPublicKey', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'storeName', 'currency', 'shippingFee', 'outsideValleyShippingFee', 'freeShippingThreshold', 'codEnabled', 'shippingPolicy', 'shopLocation', 'shopMapUrl', 'paymentLabel', 'paymentLinkUrl', 'paymentQrPayload', 'paymentInstructions', 'esewaEnabled', 'esewaEnv', 'esewaProductCode', 'khaltiEnabled', 'khaltiEnv', 'khaltiPublicKey', 'updatedAt'])
         && data.ownerId is string && data.ownerId == storeId && isValidId(data.ownerId)
         && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 80
         && data.currency in ['USD', 'EUR', 'GBP', 'INR', 'NPR', 'PHP', 'SGD', 'AUD']
         && data.shippingFee is number && data.shippingFee >= 0 && data.shippingFee <= 10000
         && (!('outsideValleyShippingFee' in data) || (data.outsideValleyShippingFee is number && data.outsideValleyShippingFee >= 0 && data.outsideValleyShippingFee <= 10000))
+        && (!('freeShippingThreshold' in data) || (data.freeShippingThreshold is number && data.freeShippingThreshold >= 0 && data.freeShippingThreshold <= 1000000))
         && (!('codEnabled' in data) || data.codEnabled is bool)
         && data.shippingPolicy is string && data.shippingPolicy.size() <= 600
         && (!('shopLocation' in data) || (data.shopLocation is string && data.shopLocation.size() <= 300))
@@ -899,14 +918,14 @@ service cloud.firestore {
 
       allow update: if isValidId(storeId)
         && isValidStoreProfileUpdate(incoming(), incoming().diff(existing()).affectedKeys())
-        && incoming().ownerId == existing().ownerId
+        && ((!('ownerId' in existing()) || existing().ownerId == '') ? (!('ownerId' in incoming()) || incoming().ownerId == storeId) : incoming().ownerId == existing().ownerId)
         && (!('createdAt' in existing()) || !('createdAt' in incoming()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && (
           (
             isStoreOwner(storeId)
             && (!('ownerEmail' in incoming().diff(existing()).affectedKeys()) || incoming().ownerEmail == '' || (incoming().ownerEmail is string && incoming().ownerEmail.lower() == userEmailLower()) || isSuperAdmin())
-            && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'currency', 'shippingFee', 'outsideValleyShippingFee', 'codEnabled', 'shippingPolicy', 'shopLocation', 'shopMapUrl', 'panVatNumber', 'aiTone', 'assignmentMode', 'paymentLabel', 'paymentLinkUrl', 'paymentQrPayload', 'paymentInstructions', 'esewaEnabled', 'esewaEnv', 'esewaProductCode', 'khaltiEnabled', 'khaltiEnv', 'khaltiPublicKey', 'khaltiMerchantId', 'replyLanguage', 'commentTriggerEnabled', 'commentReplyMode', 'commentKeywords', 'commentAutoReplyTemplate', 'commentPriceKeywords', 'commentPriceTemplate', 'commentDeliveryKeywords', 'commentDeliveryTemplate', 'commentLocationKeywords', 'commentLocationTemplate', 'metaPageId', 'metaPageName', 'metaIgUsername', 'waPhoneNumberId', 'waDisplayPhone', 'defaultCourier', 'dispatcherPhone', 'courierContacts', 'enabledCouriers', 'pathaoEnabled', 'pathaoEnv', 'pathaoClientId', 'pathaoStoreId', 'pathaoUsername', 'setupCompleted', 'sampleSeeded', 'ownerEmail', 'ownerDisplayName', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'currency', 'shippingFee', 'outsideValleyShippingFee', 'freeShippingThreshold', 'codEnabled', 'shippingPolicy', 'shopLocation', 'shopMapUrl', 'panVatNumber', 'aiTone', 'assignmentMode', 'paymentLabel', 'paymentLinkUrl', 'paymentQrPayload', 'paymentInstructions', 'esewaEnabled', 'esewaEnv', 'esewaProductCode', 'khaltiEnabled', 'khaltiEnv', 'khaltiPublicKey', 'khaltiMerchantId', 'replyLanguage', 'commentTriggerEnabled', 'commentReplyMode', 'commentKeywords', 'commentAutoReplyTemplate', 'commentPriceKeywords', 'commentPriceTemplate', 'commentDeliveryKeywords', 'commentDeliveryTemplate', 'commentLocationKeywords', 'commentLocationTemplate', 'metaPageId', 'metaPageName', 'metaIgUsername', 'waPhoneNumberId', 'waDisplayPhone', 'defaultCourier', 'dispatcherPhone', 'courierContacts', 'enabledCouriers', 'pathaoEnabled', 'pathaoEnv', 'pathaoClientId', 'pathaoStoreId', 'pathaoUsername', 'ncmEnabled', 'ncmEnv', 'ncmBranchName', 'ncmBranchCode', 'upayaEnabled', 'upayaEnv', 'upayaConnectedLabel', 'setupCompleted', 'sampleSeeded', 'ownerEmail', 'ownerDisplayName', 'updatedAt'])
           )
           || (
             isSuperAdmin()
@@ -931,13 +950,13 @@ service cloud.firestore {
         allow delete: if isStoreOwner(storeId) && isValidId(storeId) && docId in ['storefront', 'catalog'];
       }
 
-      // Server-Sealed Encrypted Meta, WhatsApp, eSewa, Khalti & Pathao Connection Bundles
+      // Server-Sealed Encrypted Meta, WhatsApp, eSewa, Khalti, Pathao, NCM & Upaya Connection Bundles
       match /integrations/{integrationId} {
-        allow get: if isStoreStaff(storeId) && isValidId(storeId) && integrationId in ['meta', 'whatsapp', 'esewa', 'khalti', 'pathao'];
+        allow get: if isStoreStaff(storeId) && isValidId(storeId) && integrationId in ['meta', 'whatsapp', 'esewa', 'khalti', 'pathao', 'ncm', 'upaya'];
         allow list: if false;
         allow create, update: if isStoreOwner(storeId)
           && isValidId(storeId)
-          && integrationId in ['meta', 'whatsapp', 'esewa', 'khalti', 'pathao']
+          && integrationId in ['meta', 'whatsapp', 'esewa', 'khalti', 'pathao', 'ncm', 'upaya']
           && incoming().keys().hasAll(['ownerId', 'pageId', 'sealedToken', 'updatedAt'])
           && incoming().keys().hasOnly(['ownerId', 'pageId', 'sealedToken', 'updatedAt'])
           && incoming().ownerId == storeId
@@ -945,7 +964,7 @@ service cloud.firestore {
           && incoming().sealedToken is string && incoming().sealedToken.size() <= 4000
           && incoming().updatedAt == request.time
           && storeExistsAfter(storeId);
-        allow delete: if isStoreOwner(storeId) && isValidId(storeId) && integrationId in ['meta', 'whatsapp', 'esewa', 'khalti', 'pathao'];
+        allow delete: if isStoreOwner(storeId) && isValidId(storeId) && integrationId in ['meta', 'whatsapp', 'esewa', 'khalti', 'pathao', 'ncm', 'upaya'];
       }
 
       // Reusable Media Library (Cloud Storage / Media URLs)

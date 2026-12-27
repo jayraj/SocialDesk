@@ -97,6 +97,10 @@ function buildPublicStorefrontPayload(
       0,
       Math.min(10000, Number(source.outsideValleyShippingFee ?? source.shippingFee) || 0)
     ),
+    freeShippingThreshold: Math.max(
+      0,
+      Math.min(1000000, Number(source.freeShippingThreshold) || 0)
+    ),
     codEnabled: source.codEnabled !== false,
     shippingPolicy: clampString(source.shippingPolicy ?? '', 600),
     shopLocation: clampString(source.shopLocation ?? '', 300),
@@ -209,6 +213,8 @@ export async function ensurePublicStorefrontSynced(store: StoreProfile): Promise
       Number(existing.shippingFee ?? 0) !== Math.max(0, Math.min(10000, Number(store.shippingFee) || 0)) ||
       Number(existing.outsideValleyShippingFee ?? existing.shippingFee ?? 0) !==
         Math.max(0, Math.min(10000, Number(store.outsideValleyShippingFee ?? store.shippingFee) || 0)) ||
+      Number(existing.freeShippingThreshold ?? 0) !==
+        Math.max(0, Math.min(1000000, Number(store.freeShippingThreshold) || 0)) ||
       Boolean(existing.codEnabled ?? true) !== Boolean(store.codEnabled !== false) ||
       (existing.shippingPolicy ?? '') !== clampString(store.shippingPolicy, 600) ||
       (existing.shopLocation ?? '') !== clampString(store.shopLocation ?? '', 300) ||
@@ -374,6 +380,12 @@ export async function ensureStoreProfile(
       ownerDisplayName,
       storeName,
       currency: storeCurrency,
+      shippingFee: defaultShippingFee,
+      outsideValleyShippingFee: defaultOutsideFee,
+      codEnabled: true,
+      shippingPolicy: defaultShippingPolicy,
+      aiTone: 'friendly' as AiTone,
+      defaultCourier: 'Pathao Parcel',
       setupCompleted: false,
       sampleSeeded: false,
       createdAt: serverTimestamp(),
@@ -698,16 +710,17 @@ export async function removeTeamMember(
 export async function updateStoreSettings(
   storeId: string,
   updates: {
-    storeName: string;
-    currency: CurrencyCode;
-    shippingFee: number;
+    storeName?: string;
+    currency?: CurrencyCode;
+    shippingFee?: number;
     outsideValleyShippingFee?: number;
+    freeShippingThreshold?: number;
     codEnabled?: boolean;
-    shippingPolicy: string;
+    shippingPolicy?: string;
     shopLocation?: string;
     shopMapUrl?: string;
     panVatNumber?: string;
-    aiTone: AiTone;
+    aiTone?: AiTone;
     replyLanguage?: ReplyLanguage;
     commentTriggerEnabled?: boolean;
     commentReplyMode?: CommentReplyMode;
@@ -744,164 +757,239 @@ export async function updateStoreSettings(
   }
 ): Promise<void> {
   const path = `stores/${storeId}`;
-  try {
-    const cleanKeywords = (list: string[]) =>
-      list
-        .map((k) => clampString(k.toLowerCase(), 40))
-        .filter(Boolean)
-        .slice(0, 20);
+  const cleanKeywords = (list: string[]) =>
+    list
+      .map((k) => clampString(k.toLowerCase(), 40))
+      .filter(Boolean)
+      .slice(0, 20);
 
-    const payload: Record<string, unknown> = {
-      storeName: clampString(updates.storeName, 80) || 'My Social Shop',
-      currency: updates.currency,
-      shippingFee: Math.max(0, Math.min(10000, Number(updates.shippingFee) || 0)),
-      shippingPolicy: clampString(updates.shippingPolicy, 600),
-      aiTone: updates.aiTone,
-      updatedAt: serverTimestamp(),
-    };
-    if (updates.outsideValleyShippingFee !== undefined) {
-      payload.outsideValleyShippingFee = Math.max(
-        0,
-        Math.min(10000, Number(updates.outsideValleyShippingFee) || 0)
-      );
-    }
-    if (updates.codEnabled !== undefined) {
-      payload.codEnabled = Boolean(updates.codEnabled);
-    }
-    if (updates.shopLocation !== undefined) {
-      payload.shopLocation = clampString(updates.shopLocation, 300);
-    }
-    if (updates.shopMapUrl !== undefined) {
-      payload.shopMapUrl = sanitizeSafeHttpUrl(updates.shopMapUrl);
-    }
-    if (updates.panVatNumber !== undefined) {
-      payload.panVatNumber = clampString(updates.panVatNumber, 32);
-    }
-    if (updates.assignmentMode) {
-      payload.assignmentMode = updates.assignmentMode;
-    }
-    if (updates.replyLanguage) {
-      payload.replyLanguage = updates.replyLanguage;
-    }
-    if (updates.commentTriggerEnabled !== undefined) {
-      payload.commentTriggerEnabled = Boolean(updates.commentTriggerEnabled);
-    }
-    if (updates.commentReplyMode) {
-      payload.commentReplyMode = updates.commentReplyMode;
-    }
-    if (updates.commentKeywords !== undefined) {
-      payload.commentKeywords = cleanKeywords(updates.commentKeywords);
-    }
-    if (updates.commentAutoReplyTemplate !== undefined) {
-      payload.commentAutoReplyTemplate = clampString(updates.commentAutoReplyTemplate, 500);
-    }
-    if (updates.commentPriceKeywords !== undefined) {
-      payload.commentPriceKeywords = cleanKeywords(updates.commentPriceKeywords);
-    }
-    if (updates.commentPriceTemplate !== undefined) {
-      payload.commentPriceTemplate = clampString(updates.commentPriceTemplate, 500);
-    }
-    if (updates.commentDeliveryKeywords !== undefined) {
-      payload.commentDeliveryKeywords = cleanKeywords(updates.commentDeliveryKeywords);
-    }
-    if (updates.commentDeliveryTemplate !== undefined) {
-      payload.commentDeliveryTemplate = clampString(updates.commentDeliveryTemplate, 500);
-    }
-    if (updates.commentLocationKeywords !== undefined) {
-      payload.commentLocationKeywords = cleanKeywords(updates.commentLocationKeywords);
-    }
-    if (updates.commentLocationTemplate !== undefined) {
-      payload.commentLocationTemplate = clampString(updates.commentLocationTemplate, 500);
-    }
-    if (updates.paymentLabel !== undefined) {
-      payload.paymentLabel = clampString(updates.paymentLabel, 80);
-    }
-    if (updates.paymentLinkUrl !== undefined) {
-      payload.paymentLinkUrl = sanitizeSafeHttpUrl(updates.paymentLinkUrl);
-    }
-    if (updates.paymentQrPayload !== undefined) {
-      payload.paymentQrPayload = clampString(updates.paymentQrPayload, 600);
-    }
-    if (updates.paymentInstructions !== undefined) {
-      payload.paymentInstructions = clampString(updates.paymentInstructions, 300);
-    }
-    if (updates.esewaEnabled !== undefined) {
-      payload.esewaEnabled = Boolean(updates.esewaEnabled);
-    }
-    if (updates.esewaEnv !== undefined) {
-      payload.esewaEnv = updates.esewaEnv === 'live' ? 'live' : 'sandbox';
-    }
-    if (updates.esewaProductCode !== undefined) {
-      payload.esewaProductCode = clampString(updates.esewaProductCode, 80);
-    }
-    if (updates.khaltiEnabled !== undefined) {
-      payload.khaltiEnabled = Boolean(updates.khaltiEnabled);
-    }
-    if (updates.khaltiEnv !== undefined) {
-      payload.khaltiEnv = updates.khaltiEnv === 'live' ? 'live' : 'sandbox';
-    }
-    if (updates.khaltiPublicKey !== undefined) {
-      payload.khaltiPublicKey = clampString(updates.khaltiPublicKey, 120);
-    }
-    if (updates.khaltiMerchantId !== undefined) {
-      payload.khaltiMerchantId = clampString(updates.khaltiMerchantId, 80);
-    }
-    if (updates.defaultCourier !== undefined) {
-      payload.defaultCourier = clampString(updates.defaultCourier, 80);
-    }
-    if (updates.dispatcherPhone !== undefined) {
-      payload.dispatcherPhone = clampString(updates.dispatcherPhone, 32);
-    }
-    if (updates.courierContacts !== undefined) {
-      const cleanContacts: Record<string, string> = {};
-      for (const [rawKey, rawVal] of Object.entries(updates.courierContacts)) {
-        const cleanKey = clampString(rawKey, 80);
-        const cleanVal = typeof rawVal === 'string' ? rawVal.trim().slice(0, 400) : '';
-        if (cleanKey && cleanVal) {
-          cleanContacts[cleanKey] = cleanVal;
-        }
-        if (Object.keys(cleanContacts).length >= 12) break;
+  const ALLOWED_CURRENCIES: CurrencyCode[] = ['USD', 'EUR', 'GBP', 'INR', 'NPR', 'PHP', 'SGD', 'AUD'];
+  const ALLOWED_AI_TONES: AiTone[] = ['friendly', 'concise', 'professional'];
+  const ALLOWED_REPLY_LANGUAGES: ReplyLanguage[] = [
+    'auto',
+    'english',
+    'roman_nepali',
+    'hinglish',
+    'nepali_devanagari',
+  ];
+  const ALLOWED_COMMENT_MODES: CommentReplyMode[] = ['private_dm', 'public_comment', 'both'];
+
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+
+  if (updates.storeName !== undefined) {
+    payload.storeName = clampString(updates.storeName, 80) || 'My Social Shop';
+  }
+  if (updates.currency !== undefined) {
+    payload.currency = ALLOWED_CURRENCIES.includes(updates.currency) ? updates.currency : 'NPR';
+  }
+  let safeShippingFee = 0;
+  if (updates.shippingFee !== undefined) {
+    safeShippingFee = Number.isFinite(Number(updates.shippingFee))
+      ? Math.max(0, Math.min(10000, Number(updates.shippingFee)))
+      : 0;
+    payload.shippingFee = safeShippingFee;
+  }
+  if (updates.shippingPolicy !== undefined) {
+    payload.shippingPolicy = clampString(updates.shippingPolicy ?? '', 600);
+  }
+  if (updates.aiTone !== undefined) {
+    payload.aiTone = ALLOWED_AI_TONES.includes(updates.aiTone) ? updates.aiTone : 'friendly';
+  }
+  if (updates.outsideValleyShippingFee !== undefined) {
+    const safeOutsideFee = Number.isFinite(Number(updates.outsideValleyShippingFee))
+      ? Math.max(0, Math.min(10000, Number(updates.outsideValleyShippingFee)))
+      : safeShippingFee;
+    payload.outsideValleyShippingFee = safeOutsideFee;
+  }
+  if (updates.freeShippingThreshold !== undefined) {
+    const safeThreshold = Number.isFinite(Number(updates.freeShippingThreshold))
+      ? Math.max(0, Math.min(1000000, Number(updates.freeShippingThreshold)))
+      : 0;
+    payload.freeShippingThreshold = safeThreshold;
+  }
+  if (updates.codEnabled !== undefined) {
+    payload.codEnabled = Boolean(updates.codEnabled);
+  }
+  if (updates.shopLocation !== undefined) {
+    payload.shopLocation = clampString(updates.shopLocation, 300);
+  }
+  if (updates.shopMapUrl !== undefined) {
+    payload.shopMapUrl = sanitizeSafeHttpUrl(updates.shopMapUrl);
+  }
+  if (updates.panVatNumber !== undefined) {
+    payload.panVatNumber = clampString(updates.panVatNumber, 32);
+  }
+  if (updates.assignmentMode === 'manual' || updates.assignmentMode === 'round_robin') {
+    payload.assignmentMode = updates.assignmentMode;
+  }
+  if (updates.replyLanguage && ALLOWED_REPLY_LANGUAGES.includes(updates.replyLanguage)) {
+    payload.replyLanguage = updates.replyLanguage;
+  }
+  if (updates.commentTriggerEnabled !== undefined) {
+    payload.commentTriggerEnabled = Boolean(updates.commentTriggerEnabled);
+  }
+  if (updates.commentReplyMode && ALLOWED_COMMENT_MODES.includes(updates.commentReplyMode)) {
+    payload.commentReplyMode = updates.commentReplyMode;
+  }
+  if (updates.commentKeywords !== undefined) {
+    payload.commentKeywords = cleanKeywords(updates.commentKeywords);
+  }
+  if (updates.commentAutoReplyTemplate !== undefined) {
+    payload.commentAutoReplyTemplate = clampString(updates.commentAutoReplyTemplate, 500);
+  }
+  if (updates.commentPriceKeywords !== undefined) {
+    payload.commentPriceKeywords = cleanKeywords(updates.commentPriceKeywords);
+  }
+  if (updates.commentPriceTemplate !== undefined) {
+    payload.commentPriceTemplate = clampString(updates.commentPriceTemplate, 500);
+  }
+  if (updates.commentDeliveryKeywords !== undefined) {
+    payload.commentDeliveryKeywords = cleanKeywords(updates.commentDeliveryKeywords);
+  }
+  if (updates.commentDeliveryTemplate !== undefined) {
+    payload.commentDeliveryTemplate = clampString(updates.commentDeliveryTemplate, 500);
+  }
+  if (updates.commentLocationKeywords !== undefined) {
+    payload.commentLocationKeywords = cleanKeywords(updates.commentLocationKeywords);
+  }
+  if (updates.commentLocationTemplate !== undefined) {
+    payload.commentLocationTemplate = clampString(updates.commentLocationTemplate, 500);
+  }
+  if (updates.paymentLabel !== undefined) {
+    payload.paymentLabel = clampString(updates.paymentLabel, 80);
+  }
+  if (updates.paymentLinkUrl !== undefined) {
+    payload.paymentLinkUrl = sanitizeSafeHttpUrl(updates.paymentLinkUrl);
+  }
+  if (updates.paymentQrPayload !== undefined) {
+    payload.paymentQrPayload = clampString(updates.paymentQrPayload, 600);
+  }
+  if (updates.paymentInstructions !== undefined) {
+    payload.paymentInstructions = clampString(updates.paymentInstructions, 300);
+  }
+  if (updates.esewaEnabled !== undefined) {
+    payload.esewaEnabled = Boolean(updates.esewaEnabled);
+  }
+  if (updates.esewaEnv !== undefined) {
+    payload.esewaEnv = updates.esewaEnv === 'live' ? 'live' : 'sandbox';
+  }
+  if (updates.esewaProductCode !== undefined) {
+    payload.esewaProductCode = clampString(updates.esewaProductCode, 80);
+  }
+  if (updates.khaltiEnabled !== undefined) {
+    payload.khaltiEnabled = Boolean(updates.khaltiEnabled);
+  }
+  if (updates.khaltiEnv !== undefined) {
+    payload.khaltiEnv = updates.khaltiEnv === 'live' ? 'live' : 'sandbox';
+  }
+  if (updates.khaltiPublicKey !== undefined) {
+    payload.khaltiPublicKey = clampString(updates.khaltiPublicKey, 120);
+  }
+  if (updates.khaltiMerchantId !== undefined) {
+    payload.khaltiMerchantId = clampString(updates.khaltiMerchantId, 80);
+  }
+  if (updates.defaultCourier !== undefined) {
+    payload.defaultCourier = clampString(updates.defaultCourier, 80);
+  }
+  if (updates.dispatcherPhone !== undefined) {
+    payload.dispatcherPhone = clampString(updates.dispatcherPhone, 32);
+  }
+  if (updates.courierContacts !== undefined) {
+    const cleanContacts: Record<string, string> = {};
+    for (const [rawKey, rawVal] of Object.entries(updates.courierContacts)) {
+      const cleanKey = clampString(rawKey, 80);
+      const cleanVal = typeof rawVal === 'string' ? rawVal.trim().slice(0, 400) : '';
+      if (cleanKey && cleanVal) {
+        cleanContacts[cleanKey] = cleanVal;
       }
-      payload.courierContacts = cleanContacts;
+      if (Object.keys(cleanContacts).length >= 12) break;
     }
-    if (updates.enabledCouriers !== undefined) {
-      const deduped: string[] = [];
-      for (const raw of updates.enabledCouriers) {
-        const clean = clampString(raw, 80);
-        if (clean && !deduped.some((c) => c.toLowerCase() === clean.toLowerCase())) {
-          deduped.push(clean);
-        }
-        if (deduped.length >= 12) break;
+    payload.courierContacts = cleanContacts;
+  }
+  if (updates.enabledCouriers !== undefined) {
+    const deduped: string[] = [];
+    for (const raw of updates.enabledCouriers) {
+      const clean = clampString(raw, 80);
+      if (clean && !deduped.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+        deduped.push(clean);
       }
-      payload.enabledCouriers = deduped;
+      if (deduped.length >= 12) break;
     }
-    if (updates.pathaoEnabled !== undefined) {
-      payload.pathaoEnabled = Boolean(updates.pathaoEnabled);
+    payload.enabledCouriers = deduped;
+  }
+  if (updates.pathaoEnabled !== undefined) {
+    payload.pathaoEnabled = Boolean(updates.pathaoEnabled);
+  }
+  if (updates.pathaoEnv !== undefined) {
+    payload.pathaoEnv = updates.pathaoEnv === 'live' ? 'live' : 'sandbox';
+  }
+  if (updates.pathaoClientId !== undefined) {
+    payload.pathaoClientId = clampString(updates.pathaoClientId, 80);
+  }
+  if (updates.pathaoStoreId !== undefined) {
+    payload.pathaoStoreId = clampString(updates.pathaoStoreId, 80);
+  }
+  if (updates.pathaoUsername !== undefined) {
+    payload.pathaoUsername = clampString(updates.pathaoUsername, 160);
+  }
+  if (updates.setupCompleted !== undefined) {
+    payload.setupCompleted = Boolean(updates.setupCompleted);
+  }
+
+  const storeRef = doc(db, 'stores', storeId);
+  const currentUser = auth.currentUser;
+  let tokenVerified: boolean | null = null;
+  if (currentUser) {
+    try {
+      const tokenRes = await currentUser.getIdTokenResult();
+      tokenVerified = tokenRes.claims?.email_verified === true;
+      if (!tokenVerified && currentUser.emailVerified) {
+        await currentUser.getIdToken(true);
+        const refreshed = await currentUser.getIdTokenResult();
+        tokenVerified = refreshed.claims?.email_verified === true;
+      }
+    } catch {
+      // Non-fatal token inspection
     }
-    if (updates.pathaoEnv !== undefined) {
-      payload.pathaoEnv = updates.pathaoEnv === 'live' ? 'live' : 'sandbox';
-    }
-    if (updates.pathaoClientId !== undefined) {
-      payload.pathaoClientId = clampString(updates.pathaoClientId, 80);
-    }
-    if (updates.pathaoStoreId !== undefined) {
-      payload.pathaoStoreId = clampString(updates.pathaoStoreId, 80);
-    }
-    if (updates.pathaoUsername !== undefined) {
-      payload.pathaoUsername = clampString(updates.pathaoUsername, 160);
-    }
-    if (updates.setupCompleted !== undefined) {
-      payload.setupCompleted = Boolean(updates.setupCompleted);
-    }
-    await updateDoc(doc(db, 'stores', storeId), payload);
-    const updatedSnap = await getDoc(doc(db, 'stores', storeId));
-    if (updatedSnap.exists()) {
-      await syncPublicStorefront(storeId, updatedSnap.data() as StoreProfile);
-    } else {
-      await syncPublicStorefront(storeId, updates);
+  }
+
+  try {
+    try {
+      await updateDoc(storeRef, payload);
+    } catch (firstErr) {
+      const code = (firstErr as { code?: string })?.code ?? '';
+      const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+      const isPerm = code === 'permission-denied' || msg.includes('insufficient permissions');
+      if (isPerm && currentUser) {
+        await currentUser.getIdToken(true).catch(() => undefined);
+        const refreshed = await currentUser.getIdTokenResult().catch(() => null);
+        if (refreshed) {
+          tokenVerified = refreshed.claims?.email_verified === true;
+        }
+        await updateDoc(storeRef, payload);
+      } else {
+        throw firstErr;
+      }
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const enrichedErr = new Error(
+      `${rawMsg} [keys=${Object.keys(payload).join(',')}; tokenVerified=${String(tokenVerified)}]`
+    );
+    handleFirestoreError(enrichedErr, OperationType.UPDATE, path);
+  }
+
+  try {
+    const updatedSnap = await getDoc(storeRef);
+    if (updatedSnap.exists()) {
+      await syncPublicStorefront(storeId, updatedSnap.data() as StoreProfile);
+    } else if (updates.storeName) {
+      await syncPublicStorefront(storeId, updates);
+    }
+  } catch {
+    // Store settings update already succeeded; public storefront sync can retry later
   }
 }
 
@@ -1240,6 +1328,99 @@ export async function loadStoreSealedPathaoConnection(
 export async function clearStoreSealedPathaoConnection(storeId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'stores', storeId, 'integrations', 'pathao'));
+  } catch {
+    // Ignore if doc does not exist
+  }
+}
+
+export async function updateStoreNcmSettings(
+  storeId: string,
+  ncm: {
+    ncmEnabled: boolean;
+    ncmEnv: 'sandbox' | 'live';
+    ncmBranchName?: string;
+    ncmBranchCode?: string;
+  }
+): Promise<void> {
+  const path = `stores/${storeId}`;
+  try {
+    await updateDoc(doc(db, 'stores', storeId), {
+      ncmEnabled: Boolean(ncm.ncmEnabled),
+      ncmEnv: ncm.ncmEnv === 'live' ? 'live' : 'sandbox',
+      ncmBranchName: clampString(ncm.ncmBranchName ?? '', 120),
+      ncmBranchCode: clampString(ncm.ncmBranchCode ?? '', 80),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateStoreUpayaSettings(
+  storeId: string,
+  upaya: {
+    upayaEnabled: boolean;
+    upayaEnv: 'sandbox' | 'live';
+    upayaConnectedLabel?: string;
+  }
+): Promise<void> {
+  const path = `stores/${storeId}`;
+  try {
+    await updateDoc(doc(db, 'stores', storeId), {
+      upayaEnabled: Boolean(upaya.upayaEnabled),
+      upayaEnv: upaya.upayaEnv === 'live' ? 'live' : 'sandbox',
+      upayaConnectedLabel: clampString(upaya.upayaConnectedLabel ?? '', 120),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveStoreSealedCourierConnection(
+  storeId: string,
+  provider: 'pathao' | 'ncm' | 'upaya',
+  label: string,
+  sealedToken: string
+): Promise<void> {
+  const cleanSealed = sealedToken.trim();
+  if (!cleanSealed || cleanSealed.length > 4000) return;
+  try {
+    await setDoc(doc(db, 'stores', storeId, 'integrations', provider), {
+      ownerId: storeId,
+      pageId: clampString(label, 80),
+      sealedToken: cleanSealed,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal if non-owner tries or transient failure
+  }
+}
+
+export async function loadStoreSealedCourierConnection(
+  storeId: string,
+  provider: 'pathao' | 'ncm' | 'upaya'
+): Promise<{ label: string; sealedToken: string } | null> {
+  try {
+    const snap = await getDoc(doc(db, 'stores', storeId, 'integrations', provider));
+    if (!snap.exists()) return null;
+    const data = snap.data() as { pageId?: string; sealedToken?: string };
+    if (!data?.sealedToken) return null;
+    return {
+      label: data.pageId ?? '',
+      sealedToken: data.sealedToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function clearStoreSealedCourierConnection(
+  storeId: string,
+  provider: 'pathao' | 'ncm' | 'upaya'
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'stores', storeId, 'integrations', provider));
   } catch {
     // Ignore if doc does not exist
   }

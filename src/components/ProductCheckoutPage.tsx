@@ -42,6 +42,104 @@ import {
   sanitizeColorsList,
   splitInitialOption,
 } from '../utils/productColors';
+import {
+  computeEffectiveShippingFee,
+  computeFreeShippingNudge,
+} from '../utils/shippingThreshold';
+
+const BUYER_PROFILE_STORAGE_KEY = 'socialdesk_buyer_profile_v1';
+
+interface SavedBuyerProfile {
+  customerPhone: string;
+  customerName: string;
+  shippingAddress: string;
+  deliveryZone?: DeliveryZone;
+  paymentMethod?: OrderPaymentMethod;
+}
+
+function getOrCreateCheckoutDraftId(storeId: string, productId: string): string {
+  if (typeof window === 'undefined' || !storeId || !productId) return '';
+  const storageKey = `socialdesk_draft_${storeId}_${productId}`;
+  try {
+    const existing = window.sessionStorage.getItem(storageKey);
+    if (existing && /^[a-zA-Z0-9_-]{8,80}$/.test(existing)) {
+      return existing;
+    }
+    const rawId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `dr_${crypto.randomUUID().replace(/-/g, '')}`
+        : `dr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+    const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    window.sessionStorage.setItem(storageKey, safeId);
+    return safeId;
+  } catch {
+    return '';
+  }
+}
+
+function clearCheckoutDraftId(storeId: string, productId: string): void {
+  if (typeof window === 'undefined' || !storeId || !productId) return;
+  try {
+    window.sessionStorage.removeItem(`socialdesk_draft_${storeId}_${productId}`);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function markCheckoutDraftComplete(storeId: string, productId: string): void {
+  if (typeof window === 'undefined' || !storeId || !productId) return;
+  let draftId = '';
+  try {
+    draftId = window.sessionStorage.getItem(`socialdesk_draft_${storeId}_${productId}`) || '';
+  } catch {
+    draftId = '';
+  }
+  clearCheckoutDraftId(storeId, productId);
+  if (!draftId || !/^[a-zA-Z0-9_-]{8,80}$/.test(draftId)) return;
+  void fetch('/api/checkout-drafts/complete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ storeId, draftId }),
+  }).catch(() => undefined);
+}
+
+function loadSavedBuyerProfile(): SavedBuyerProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(BUYER_PROFILE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedBuyerProfile>;
+    const customerPhone = typeof parsed.customerPhone === 'string' ? parsed.customerPhone.slice(0, 32) : '';
+    const customerName = typeof parsed.customerName === 'string' ? parsed.customerName.slice(0, 100) : '';
+    const shippingAddress = typeof parsed.shippingAddress === 'string' ? parsed.shippingAddress.slice(0, 300) : '';
+    if (!customerPhone && !customerName && !shippingAddress) return null;
+    const deliveryZone: DeliveryZone | undefined =
+      parsed.deliveryZone === 'inside_valley' ||
+      parsed.deliveryZone === 'outside_valley' ||
+      parsed.deliveryZone === 'pickup'
+        ? parsed.deliveryZone
+        : undefined;
+    const paymentMethod: OrderPaymentMethod | undefined =
+      parsed.paymentMethod === 'esewa' ||
+      parsed.paymentMethod === 'khalti' ||
+      parsed.paymentMethod === 'qr_prepaid' ||
+      parsed.paymentMethod === 'cod'
+        ? parsed.paymentMethod
+        : undefined;
+    return { customerPhone, customerName, shippingAddress, deliveryZone, paymentMethod };
+  } catch {
+    return null;
+  }
+}
+
+function saveBuyerProfile(profile: SavedBuyerProfile): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(BUYER_PROFILE_STORAGE_KEY, JSON.stringify(profile));
+  } catch {
+    // ignore storage quota / privacy mode failures
+  }
+}
 
 interface ParsedBuyRoute {
   storeId: string;
@@ -189,8 +287,13 @@ export const ProductCheckoutPage: React.FC = () => {
   const [submitError, setSubmitError] = useState('');
   const [copiedPayload, setCopiedPayload] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedSummary, setCopiedSummary] = useState(false);
   const [receipt, setReceipt] = useState<ReceiptState | null>(null);
   const [isOwnerPreview, setIsOwnerPreview] = useState(false);
+  const [restoredSavedProfile, setRestoredSavedProfile] = useState(false);
+  const buyerProfileLoadedRef = React.useRef(false);
+  const lastDraftSignatureRef = React.useRef('');
+  const draftIdRef = React.useRef('');
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -215,10 +318,44 @@ export const ProductCheckoutPage: React.FC = () => {
         setStorefront(res.storefront);
         setProduct(res.product);
         if (!route.esewaStatus && !route.khaltiReturn) {
-          if (res.storefront?.esewaEnabled) {
+          const hasQr = Boolean(
+            res.storefront?.paymentQrPayload?.trim() ||
+              sanitizeSafeHttpUrl(res.storefront?.paymentLinkUrl ?? '')
+          );
+          const savedProfile = !buyerProfileLoadedRef.current ? loadSavedBuyerProfile() : null;
+          if (!buyerProfileLoadedRef.current) {
+            buyerProfileLoadedRef.current = true;
+            if (savedProfile) {
+              setCustomerPhone((prev) => prev || savedProfile.customerPhone);
+              setCustomerName((prev) => prev || savedProfile.customerName);
+              setShippingAddress((prev) => prev || savedProfile.shippingAddress);
+              if (savedProfile.deliveryZone) {
+                setDeliveryZone(savedProfile.deliveryZone);
+              }
+              setRestoredSavedProfile(true);
+            }
+          }
+
+          const isPreferredEnabled = (method?: OrderPaymentMethod): method is OrderPaymentMethod => {
+            if (method === 'esewa') return Boolean(res.storefront?.esewaEnabled);
+            if (method === 'khalti') return Boolean(res.storefront?.khaltiEnabled);
+            if (method === 'qr_prepaid') return hasQr;
+            if (method === 'cod') return res.storefront?.codEnabled !== false;
+            return false;
+          };
+
+          if (savedProfile?.paymentMethod && isPreferredEnabled(savedProfile.paymentMethod)) {
+            setPaymentMethod(savedProfile.paymentMethod);
+          } else if (res.storefront?.esewaEnabled) {
             setPaymentMethod('esewa');
           } else if (res.storefront?.khaltiEnabled) {
             setPaymentMethod('khalti');
+          } else if (hasQr) {
+            setPaymentMethod('qr_prepaid');
+          } else if (res.storefront?.codEnabled !== false) {
+            setPaymentMethod('cod');
+          } else {
+            setPaymentMethod('qr_prepaid');
           }
         }
         if (!res.product) {
@@ -381,6 +518,21 @@ export const ProductCheckoutPage: React.FC = () => {
           conversationId: draft.conversationId || route.conversationId || undefined,
           channel: draft.channel || route.channel,
         });
+
+        void fetch('/api/push/notify-checkout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            storeId: route.storeId,
+            submissionCode: submission.submissionCode,
+            customerName: draft.customerName,
+            productName: draft.productName || product?.name || 'Product',
+            paymentMethod: 'esewa',
+            qty: draft.qty,
+          }),
+        }).catch(() => undefined);
+
+        markCheckoutDraftComplete(route.storeId, route.productId);
 
         if (cancelled) return;
 
@@ -592,6 +744,21 @@ export const ProductCheckoutPage: React.FC = () => {
           channel: draft.channel || route.channel,
         });
 
+        void fetch('/api/push/notify-checkout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            storeId: route.storeId,
+            submissionCode: submission.submissionCode,
+            customerName: draft.customerName,
+            productName: draft.productName || product?.name || 'Product',
+            paymentMethod: 'khalti',
+            qty: draft.qty,
+          }),
+        }).catch(() => undefined);
+
+        markCheckoutDraftComplete(route.storeId, route.productId);
+
         if (cancelled) return;
 
         const nextReceipt: ReceiptState = {
@@ -669,20 +836,133 @@ export const ProductCheckoutPage: React.FC = () => {
     return methods;
   }, [storefront]);
 
-  const effectiveShippingFee = useMemo(() => {
-    if (deliveryZone === 'pickup') return 0;
-    if (deliveryZone === 'outside_valley') return outsideFee;
-    return insideFee;
-  }, [deliveryZone, insideFee, outsideFee]);
-
+  const freeShippingThreshold = Math.max(0, Number(storefront?.freeShippingThreshold ?? 0));
   const unitPrice = Math.max(0, Number(product?.price ?? 0));
   const subtotal = unitPrice * qty;
+  const maxQty = product && product.stock > 0 ? Math.min(100, product.stock) : 1;
+
+  const shippingCalc = useMemo(
+    () =>
+      computeEffectiveShippingFee({
+        deliveryZone,
+        insideFee,
+        outsideFee,
+        subtotal,
+        freeShippingThreshold,
+      }),
+    [deliveryZone, insideFee, outsideFee, subtotal, freeShippingThreshold]
+  );
+
+  const effectiveShippingFee = shippingCalc.effectiveFee;
   const total = subtotal + effectiveShippingFee;
+
+  const freeShippingNudge = useMemo(
+    () =>
+      computeFreeShippingNudge({
+        deliveryZone,
+        insideFee,
+        outsideFee,
+        unitPrice,
+        qty,
+        maxQty,
+        freeShippingThreshold,
+        currency,
+      }),
+    [deliveryZone, insideFee, outsideFee, unitPrice, qty, maxQty, freeShippingThreshold, currency]
+  );
 
   const isOutOfStock = !product || product.stock <= 0;
   const isPaused = Boolean(product && product.stock > 0 && !product.active);
   const isAvailable = Boolean(product && product.active && product.stock > 0);
-  const maxQty = product && product.stock > 0 ? Math.min(100, product.stock) : 1;
+
+  // Persist buyer profile for frictionless repeat one-product checkouts
+  useEffect(() => {
+    if (!buyerProfileLoadedRef.current) return;
+    if (!customerPhone.trim() && !customerName.trim() && !shippingAddress.trim()) return;
+    const timer = window.setTimeout(() => {
+      saveBuyerProfile({
+        customerPhone: customerPhone.slice(0, 32),
+        customerName: customerName.slice(0, 100),
+        shippingAddress: shippingAddress.slice(0, 300),
+        deliveryZone,
+        paymentMethod,
+      });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [customerPhone, customerName, shippingAddress, deliveryZone, paymentMethod]);
+
+  // Debounced abandoned checkout beacon (only fires once buyer enters >= 7 phone digits)
+  useEffect(() => {
+    if (
+      loading ||
+      verifyingEsewa ||
+      verifyingKhalti ||
+      receipt ||
+      !isAvailable ||
+      !product ||
+      !route.storeId ||
+      !route.productId
+    ) {
+      return;
+    }
+    const phoneDigits = customerPhone.replace(/\D/g, '');
+    if (phoneDigits.length < 7) return;
+
+    if (!draftIdRef.current) {
+      draftIdRef.current = getOrCreateCheckoutDraftId(route.storeId, route.productId);
+    }
+    const draftId = draftIdRef.current;
+    if (!draftId) return;
+
+    const combinedOpt = combineOptionSelection(selectedColor, selectedVariant);
+    const payload = {
+      storeId: route.storeId,
+      productId: route.productId,
+      draftId,
+      productName: product.name,
+      selectedVariant: combinedOpt || undefined,
+      qty,
+      total,
+      currency,
+      deliveryZone,
+      customerName: customerName.trim(),
+      customerPhone: customerPhone.trim(),
+      shippingAddress: shippingAddress.trim(),
+      channel: route.channel,
+    };
+    const signature = JSON.stringify(payload);
+    if (signature === lastDraftSignatureRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastDraftSignatureRef.current = signature;
+      void fetch('/api/checkout-drafts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: signature,
+      }).catch(() => undefined);
+    }, 2500);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    loading,
+    verifyingEsewa,
+    verifyingKhalti,
+    receipt,
+    isAvailable,
+    product,
+    route.storeId,
+    route.productId,
+    route.channel,
+    selectedColor,
+    selectedVariant,
+    qty,
+    total,
+    currency,
+    deliveryZone,
+    customerName,
+    customerPhone,
+    shippingAddress,
+  ]);
 
   const safePaymentLink = sanitizeSafeHttpUrl(storefront?.paymentLinkUrl ?? '');
   const qrValue = useMemo(() => {
@@ -986,6 +1266,23 @@ export const ProductCheckoutPage: React.FC = () => {
         channel: route.channel,
       });
 
+      void fetch('/api/push/notify-checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          storeId: route.storeId,
+          submissionCode: result.submissionCode,
+          customerName: cleanName,
+          productName: product.name,
+          paymentMethod,
+          qty,
+        }),
+      }).catch(() => undefined);
+
+      markCheckoutDraftComplete(route.storeId, route.productId);
+      draftIdRef.current = '';
+      lastDraftSignatureRef.current = '';
+
       setReceipt({
         submissionCode: result.submissionCode,
         productName: product.name,
@@ -1091,12 +1388,15 @@ export const ProductCheckoutPage: React.FC = () => {
   const variants = (product.variants ?? []).filter(Boolean);
   const combinedSelectionLabel = combineOptionSelection(selectedColor, selectedVariant);
   const safeShopMapUrl = sanitizeSafeHttpUrl(storefront?.shopMapUrl ?? '');
-  const paymentOptionCount = 1 + Number(esewaEnabled) + Number(khaltiEnabled) + Number(codEnabled);
+  const hasConfiguredQr = Boolean(storefront?.paymentQrPayload?.trim() || safePaymentLink);
+  const showQrPrepaidOption = hasConfiguredQr || (!esewaEnabled && !khaltiEnabled && !codEnabled);
+  const paymentOptionCount =
+    Number(showQrPrepaidOption) + Number(esewaEnabled) + Number(khaltiEnabled) + Number(codEnabled);
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A]">
-      {/* Consolidated Shop Top Bar */}
-      <header className="bg-white border-b border-[#E2E8F0] sticky top-0 z-20">
+      {/* Consolidated Shop Top Bar (non-sticky on mobile to preserve checkout viewport) */}
+      <header className="bg-white border-b border-[#E2E8F0] lg:sticky lg:top-0 z-20">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2 md:gap-6">
           <div className="flex items-start gap-2.5 min-w-0">
             <ShoppingBag className="w-4 h-4 text-[#2563EB] shrink-0 mt-1" />
@@ -1292,22 +1592,75 @@ export const ProductCheckoutPage: React.FC = () => {
               </div>
             )}
 
-            <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
-              {route.storeId && (
-                <a
-                  href={`/shop/${encodeURIComponent(route.storeId)}`}
-                  className="flex-1 min-h-[44px] px-4 py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-semibold inline-flex items-center justify-center transition-colors whitespace-nowrap"
+            <div className="pt-2 space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const msg = [
+                      `Order ${receipt.submissionCode} — ${storeName}`,
+                      `Item: ${receipt.productName}${receipt.selectedVariant ? ` (${receipt.selectedVariant})` : ''} × ${receipt.qty}`,
+                      `Total: ${formatMoney(receipt.total, receipt.currency)}`,
+                      `Payment: ${
+                        receipt.paymentMethod === 'esewa'
+                          ? 'eSewa (Verified)'
+                          : receipt.paymentMethod === 'khalti'
+                            ? 'Khalti (Verified)'
+                            : receipt.paymentMethod === 'qr_prepaid'
+                              ? 'QR Prepaid'
+                              : 'Cash on Delivery'
+                      }${receipt.paymentReference ? ` (${receipt.paymentReference})` : ''}`,
+                      `Customer: ${receipt.customerName} (${receipt.customerPhone})`,
+                      `Delivery: ${deliveryZoneLabel(receipt.deliveryZone)} — ${receipt.shippingAddress}`,
+                    ].join('\n');
+                    void navigator.clipboard.writeText(msg);
+                    setCopiedSummary(true);
+                    window.setTimeout(() => setCopiedSummary(false), 1800);
+                  }}
+                  className="flex-1 min-h-[42px] px-3.5 py-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-xs font-semibold text-[#0F172A] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
                 >
-                  Browse {storeName}
+                  {copiedSummary ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#16A34A]" />
+                      <span>Summary Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy Order Summary</span>
+                    </>
+                  )}
+                </button>
+                <a
+                  href={`https://wa.me/?text=${encodeURIComponent(
+                    `Order ${receipt.submissionCode} (${storeName}): ${receipt.productName}${receipt.selectedVariant ? ` - ${receipt.selectedVariant}` : ''} x${receipt.qty} · Total ${formatMoney(receipt.total, receipt.currency)}`
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[42px] px-3.5 py-2 rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] hover:bg-[#DCFCE7] text-xs font-semibold text-[#15803D] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                >
+                  <span>Share on WhatsApp</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
                 </a>
-              )}
-              <button
-                type="button"
-                onClick={resetReceipt}
-                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#F8FAFC] text-sm font-medium text-[#0F172A] transition-colors whitespace-nowrap"
-              >
-                Order Another Option
-              </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {route.storeId && (
+                  <a
+                    href={`/shop/${encodeURIComponent(route.storeId)}`}
+                    className="flex-1 min-h-[44px] px-4 py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-semibold inline-flex items-center justify-center transition-colors whitespace-nowrap"
+                  >
+                    Browse {storeName}
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={resetReceipt}
+                  className="flex-1 min-h-[44px] px-4 py-2.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#F8FAFC] text-sm font-medium text-[#0F172A] transition-colors whitespace-nowrap"
+                >
+                  Order Another Option
+                </button>
+              </div>
             </div>
           </section>
         ) : (
@@ -1358,14 +1711,18 @@ export const ProductCheckoutPage: React.FC = () => {
                         <span
                           className={
                             isAvailable
-                              ? 'text-[#16A34A] font-medium'
+                              ? product.stock <= 5
+                                ? 'text-[#D97706] font-semibold'
+                                : 'text-[#16A34A] font-medium'
                               : isPaused
                                 ? 'text-[#D97706] font-medium'
                                 : 'text-[#DC2626] font-medium'
                           }
                         >
                           {isAvailable
-                            ? `In stock (${product.stock} available)`
+                            ? product.stock <= 5
+                              ? `Only ${product.stock} left in stock`
+                              : `In stock (${product.stock} available)`
                             : isPaused
                               ? 'Currently paused'
                               : 'Out of stock'}
@@ -1385,6 +1742,22 @@ export const ProductCheckoutPage: React.FC = () => {
                       {product.description}
                     </p>
                   )}
+
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#64748B] pt-1">
+                    {codEnabled && (
+                      <>
+                        <span className="font-medium text-[#0F172A]">Cash on Delivery</span>
+                        <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+                      </>
+                    )}
+                    {(esewaEnabled || khaltiEnabled) && (
+                      <>
+                        <span className="font-medium text-[#16A34A]">Instant Wallet Verify</span>
+                        <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+                      </>
+                    )}
+                    <span>Guest Checkout · Direct Dispatch</span>
+                  </div>
 
                   {storefront?.shippingPolicy?.trim() && (
                     <div className="pt-4 border-t border-[#F1F5F9] text-xs sm:text-sm text-[#475569]">
@@ -1432,7 +1805,7 @@ export const ProductCheckoutPage: React.FC = () => {
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold text-[#0F172A]">
-                    01. Options &amp; Quantity
+                    01. Pick Size &amp; Color
                   </h3>
                   <span className="text-xs font-mono tabular-nums text-[#64748B]">
                     {formatMoney(subtotal, currency)}
@@ -1530,23 +1903,93 @@ export const ProductCheckoutPage: React.FC = () => {
                     </button>
                   </div>
                 </div>
+
+                {freeShippingNudge.show && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs space-y-2 ${
+                      freeShippingNudge.unlocked
+                        ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#15803D]'
+                        : 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1E40AF]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-medium leading-snug">
+                        <Truck className="w-3.5 h-3.5 shrink-0" />
+                        <span>{freeShippingNudge.label}</span>
+                      </span>
+                      {freeShippingNudge.canAddOneTap && isAvailable && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQty((prev) =>
+                              Math.min(maxQty, prev + freeShippingNudge.addQtyNeeded)
+                            )
+                          }
+                          className="shrink-0 min-h-[34px] px-2.5 py-1 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-semibold whitespace-nowrap transition-colors"
+                        >
+                          +{freeShippingNudge.addQtyNeeded} for Free
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      className={`h-1.5 w-full rounded-full overflow-hidden ${
+                        freeShippingNudge.unlocked ? 'bg-[#DCFCE7]' : 'bg-[#DBEAFE]'
+                      }`}
+                    >
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          freeShippingNudge.unlocked ? 'bg-[#16A34A]' : 'bg-[#2563EB]'
+                        }`}
+                        style={{ width: `${freeShippingNudge.progressPct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Step 2: Delivery & Customer Details */}
               <div className="pt-5 border-t border-[#F1F5F9] space-y-4">
-                <h3 className="text-xs font-semibold text-[#0F172A]">
-                  02. Delivery &amp; Contact
-                </h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-[#0F172A]">
+                    02. Where to Deliver
+                  </h3>
+                  {restoredSavedProfile && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomerPhone('');
+                        setCustomerName('');
+                        setShippingAddress('');
+                        setRestoredSavedProfile(false);
+                        try {
+                          window.localStorage.removeItem(BUYER_PROFILE_STORAGE_KEY);
+                        } catch {
+                          // ignore storage errors
+                        }
+                      }}
+                      className="text-[11px] font-medium text-[#2563EB] hover:underline whitespace-nowrap"
+                    >
+                      Saved details · Clear
+                    </button>
+                  )}
+                </div>
 
                 <div className="grid grid-cols-3 gap-2">
                   {(
                     [
-                      { id: 'inside_valley' as DeliveryZone, label: 'Inside Valley', fee: insideFee },
-                      { id: 'outside_valley' as DeliveryZone, label: 'Outside Valley', fee: outsideFee },
-                      { id: 'pickup' as DeliveryZone, label: 'Store Pickup', fee: 0 },
+                      { id: 'inside_valley' as DeliveryZone, label: 'Inside Valley' },
+                      { id: 'outside_valley' as DeliveryZone, label: 'Outside Valley' },
+                      { id: 'pickup' as DeliveryZone, label: 'Store Pickup' },
                     ]
                   ).map((opt) => {
                     const active = deliveryZone === opt.id;
+                    const zoneCalc = computeEffectiveShippingFee({
+                      deliveryZone: opt.id,
+                      insideFee,
+                      outsideFee,
+                      subtotal,
+                      freeShippingThreshold,
+                    });
                     return (
                       <button
                         key={opt.id}
@@ -1555,15 +1998,28 @@ export const ProductCheckoutPage: React.FC = () => {
                           setDeliveryZone(opt.id);
                           if (submitError) setSubmitError('');
                         }}
-                        className={`min-h-[50px] px-2 py-2 rounded-lg border text-center transition-colors ${
+                        className={`min-h-[54px] px-2 py-2 rounded-lg border text-center transition-colors ${
                           active
                             ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8]'
                             : 'border-[#E2E8F0] bg-white text-[#334155] hover:bg-[#F8FAFC]'
                         }`}
                       >
                         <div className="text-[11px] font-semibold leading-tight">{opt.label}</div>
-                        <div className="text-[11px] font-mono tabular-nums mt-0.5 text-[#64748B]">
-                          {opt.fee > 0 ? formatMoney(opt.fee, currency) : 'Free'}
+                        <div className="text-[11px] font-mono tabular-nums mt-0.5 flex items-center justify-center gap-1 flex-wrap">
+                          {zoneCalc.freeByThreshold ? (
+                            <>
+                              <span className="line-through text-[#94A3B8]">
+                                {formatMoney(zoneCalc.baseFee, currency)}
+                              </span>
+                              <span className="font-semibold text-[#16A34A]">Free</span>
+                            </>
+                          ) : (
+                            <span className={zoneCalc.effectiveFee === 0 ? 'text-[#16A34A] font-medium' : 'text-[#64748B]'}>
+                              {zoneCalc.effectiveFee > 0
+                                ? formatMoney(zoneCalc.effectiveFee, currency)
+                                : 'Free'}
+                            </span>
+                          )}
                         </div>
                       </button>
                     );
@@ -1592,31 +2048,14 @@ export const ProductCheckoutPage: React.FC = () => {
 
                 <div className="space-y-3">
                   <div>
-                    <label htmlFor="buyer-name" className="block text-xs font-medium text-[#475569] mb-1">
-                      Full Name
-                    </label>
-                    <input
-                      id="buyer-name"
-                      type="text"
-                      required
-                      maxLength={100}
-                      value={customerName}
-                      onChange={(e) => {
-                        setCustomerName(e.target.value);
-                        if (submitError) setSubmitError('');
-                      }}
-                      placeholder="e.g. Nadia Gome"
-                      className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-[#CBD5E1] bg-white text-sm text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                    />
-                  </div>
-
-                  <div>
                     <label htmlFor="buyer-phone" className="block text-xs font-medium text-[#475569] mb-1">
                       Phone / WhatsApp Number
                     </label>
                     <input
                       id="buyer-phone"
                       type="tel"
+                      inputMode="tel"
+                      autoComplete="tel"
                       required
                       maxLength={32}
                       value={customerPhone}
@@ -1630,12 +2069,33 @@ export const ProductCheckoutPage: React.FC = () => {
                   </div>
 
                   <div>
+                    <label htmlFor="buyer-name" className="block text-xs font-medium text-[#475569] mb-1">
+                      Full Name
+                    </label>
+                    <input
+                      id="buyer-name"
+                      type="text"
+                      autoComplete="name"
+                      required
+                      maxLength={100}
+                      value={customerName}
+                      onChange={(e) => {
+                        setCustomerName(e.target.value);
+                        if (submitError) setSubmitError('');
+                      }}
+                      placeholder="Your full name"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-[#CBD5E1] bg-white text-sm text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
+                    />
+                  </div>
+
+                  <div>
                     <label htmlFor="buyer-address" className="block text-xs font-medium text-[#475569] mb-1">
                       {deliveryZone === 'pickup' ? 'Pickup Note (optional)' : 'Delivery Address'}
                     </label>
                     <textarea
                       id="buyer-address"
                       rows={2}
+                      autoComplete="street-address"
                       required={deliveryZone !== 'pickup'}
                       maxLength={300}
                       value={shippingAddress}
@@ -1657,7 +2117,7 @@ export const ProductCheckoutPage: React.FC = () => {
               {/* Step 3: Payment Method */}
               <div className="pt-5 border-t border-[#F1F5F9] space-y-4">
                 <h3 className="text-xs font-semibold text-[#0F172A]">
-                  03. Payment Method
+                  03. How You Want to Pay
                 </h3>
 
                 <div
@@ -1672,7 +2132,7 @@ export const ProductCheckoutPage: React.FC = () => {
                         setPaymentMethod('esewa');
                         if (submitError) setSubmitError('');
                       }}
-                      className={`min-h-[54px] px-3 py-2 rounded-lg border text-left transition-colors ${
+                      className={`min-h-[56px] px-3 py-2 rounded-lg border text-left transition-colors ${
                         paymentMethod === 'esewa'
                           ? 'border-[#16A34A] bg-[#F0FDF4] text-[#15803D]'
                           : 'border-[#E2E8F0] bg-white text-[#334155] hover:bg-[#F8FAFC]'
@@ -1692,7 +2152,7 @@ export const ProductCheckoutPage: React.FC = () => {
                         setPaymentMethod('khalti');
                         if (submitError) setSubmitError('');
                       }}
-                      className={`min-h-[54px] px-3 py-2 rounded-lg border text-left transition-colors ${
+                      className={`min-h-[56px] px-3 py-2 rounded-lg border text-left transition-colors ${
                         paymentMethod === 'khalti'
                           ? 'border-[#5C2D91] bg-[#F5F3FF] text-[#5C2D91]'
                           : 'border-[#E2E8F0] bg-white text-[#334155] hover:bg-[#F8FAFC]'
@@ -1705,21 +2165,23 @@ export const ProductCheckoutPage: React.FC = () => {
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPaymentMethod('qr_prepaid');
-                      if (submitError) setSubmitError('');
-                    }}
-                    className={`min-h-[54px] px-3 py-2 rounded-lg border text-left transition-colors ${
-                      paymentMethod === 'qr_prepaid'
-                        ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8]'
-                        : 'border-[#E2E8F0] bg-white text-[#334155] hover:bg-[#F8FAFC]'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold">QR Prepaid</div>
-                    <div className="text-[11px] opacity-80 mt-0.5">Scan &amp; enter ref ID</div>
-                  </button>
+                  {showQrPrepaidOption && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentMethod('qr_prepaid');
+                        if (submitError) setSubmitError('');
+                      }}
+                      className={`min-h-[56px] px-3 py-2 rounded-lg border text-left transition-colors ${
+                        paymentMethod === 'qr_prepaid'
+                          ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8]'
+                          : 'border-[#E2E8F0] bg-white text-[#334155] hover:bg-[#F8FAFC]'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">QR Prepaid</div>
+                      <div className="text-[11px] opacity-80 mt-0.5">Scan &amp; enter ref ID</div>
+                    </button>
+                  )}
 
                   {codEnabled && (
                     <button
@@ -1728,7 +2190,7 @@ export const ProductCheckoutPage: React.FC = () => {
                         setPaymentMethod('cod');
                         if (submitError) setSubmitError('');
                       }}
-                      className={`min-h-[54px] px-3 py-2 rounded-lg border text-left transition-colors ${
+                      className={`min-h-[56px] px-3 py-2 rounded-lg border text-left transition-colors ${
                         paymentMethod === 'cod'
                           ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8]'
                           : 'border-[#E2E8F0] bg-white text-[#334155] hover:bg-[#F8FAFC]'
@@ -1918,10 +2380,19 @@ export const ProductCheckoutPage: React.FC = () => {
                 </div>
                 <div className="flex items-center justify-between text-[#475569]">
                   <span>Delivery ({deliveryZoneLabel(deliveryZone)})</span>
-                  <span className="font-mono tabular-nums">
-                    {effectiveShippingFee > 0
-                      ? formatMoney(effectiveShippingFee, currency)
-                      : 'Free'}
+                  <span className="font-mono tabular-nums inline-flex items-center gap-1.5">
+                    {shippingCalc.freeByThreshold ? (
+                      <>
+                        <span className="line-through text-[#94A3B8]">
+                          {formatMoney(shippingCalc.baseFee, currency)}
+                        </span>
+                        <span className="font-semibold text-[#16A34A]">Free</span>
+                      </>
+                    ) : effectiveShippingFee > 0 ? (
+                      formatMoney(effectiveShippingFee, currency)
+                    ) : (
+                      <span className="text-[#16A34A] font-medium">Free</span>
+                    )}
                   </span>
                 </div>
                 <div className="pt-2.5 border-t border-[#E2E8F0] flex items-center justify-between text-base font-bold text-[#0F172A]">

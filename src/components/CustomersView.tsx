@@ -1,9 +1,18 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Edit3, MessageCircle, GitMerge, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Edit3,
+  GitMerge,
+  MessageCircle,
+  Phone,
+  Search,
+} from 'lucide-react';
 import { mergeDuplicateCustomers, updateCustomerProfile } from '../services/storeService';
 import { Customer, Order, SocialChannel, StoreProfile } from '../types/socialdesk';
 import { findDuplicateCustomerGroups, DuplicateCustomerGroup } from '../utils/customerIdentity';
-import { channelLabel, formatMoney } from '../utils/formatters';
+import { parseDashboardDate } from '../utils/dashboardMetrics';
+import { channelLabel, formatMoney, formatTimestamp } from '../utils/formatters';
 import { isHighSeverityCancelReason } from '../utils/codRisk';
 import { ResponsiveSheet } from './ui/ResponsiveSheet';
 
@@ -34,7 +43,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   onShowToast,
 }) => {
   const [channelFilter, setChannelFilter] = useState<'all' | SocialChannel>('all');
-  const [trustFilter, setTrustFilter] = useState<'all' | 'repeat' | 'risk'>('all');
+  const [trustFilter, setTrustFilter] = useState<'all' | 'repeat' | 'risk' | 'no_orders'>('all');
+  const [sortMode, setSortMode] = useState<'recent' | 'spend' | 'orders'>('recent');
   const [searchQuery, setSearchQuery] = useState('');
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [mergeSheetOpen, setMergeSheetOpen] = useState(false);
@@ -50,7 +60,15 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   const trustByCustomerId = useMemo(() => {
     const map = new Map<
       string,
-      { delivered: number; cancelled: number; rto: number; active: number; codCount: number }
+      {
+        delivered: number;
+        cancelled: number;
+        rto: number;
+        active: number;
+        codCount: number;
+        lastOrder?: Order;
+        lastOrderTimeMs: number;
+      }
     >();
     for (const o of orders) {
       const existing = map.get(o.customerId) ?? {
@@ -59,6 +77,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         rto: 0,
         active: 0,
         codCount: 0,
+        lastOrder: undefined,
+        lastOrderTimeMs: 0,
       };
       if (o.status === 'shipped') existing.delivered += 1;
       else if (o.status === 'cancelled') {
@@ -68,6 +88,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         }
       } else existing.active += 1;
       if (o.paymentMethod === 'cod') existing.codCount += 1;
+      const orderMs = parseDashboardDate(o.createdAt)?.getTime() ?? 0;
+      if (!existing.lastOrder || orderMs >= existing.lastOrderTimeMs) {
+        existing.lastOrder = o;
+        existing.lastOrderTimeMs = orderMs;
+      }
       map.set(o.customerId, existing);
     }
     return map;
@@ -75,10 +100,13 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 
   const filteredCustomers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return customers.filter((c) => {
+    const list = customers.filter((c) => {
       if (channelFilter !== 'all' && c.channel !== channelFilter) return false;
       if (trustFilter !== 'all') {
         const trust = trustByCustomerId.get(c.id);
+        const totalTracked = trust
+          ? trust.delivered + trust.cancelled + trust.active
+          : c.orderCount;
         const isRepeat = Boolean(trust && trust.delivered >= 2 && trust.cancelled === 0);
         const isRisk = Boolean(
           trust &&
@@ -88,6 +116,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         );
         if (trustFilter === 'repeat' && !isRepeat) return false;
         if (trustFilter === 'risk' && !isRisk) return false;
+        if (trustFilter === 'no_orders' && totalTracked > 0) return false;
       }
       if (
         q &&
@@ -99,7 +128,24 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       }
       return true;
     });
-  }, [customers, channelFilter, trustFilter, trustByCustomerId, searchQuery]);
+
+    const getRecentMs = (c: Customer) =>
+      Math.max(
+        trustByCustomerId.get(c.id)?.lastOrderTimeMs ?? 0,
+        parseDashboardDate(c.updatedAt)?.getTime() ?? 0,
+        parseDashboardDate(c.createdAt)?.getTime() ?? 0
+      );
+
+    return [...list].sort((a, b) => {
+      if (sortMode === 'spend') {
+        return (Number(b.totalSpend) || 0) - (Number(a.totalSpend) || 0);
+      }
+      if (sortMode === 'orders') {
+        return (Number(b.orderCount) || 0) - (Number(a.orderCount) || 0);
+      }
+      return getRecentMs(b) - getRecentMs(a);
+    });
+  }, [customers, channelFilter, trustFilter, trustByCustomerId, searchQuery, sortMode]);
 
   const duplicateGroups = useMemo(() => findDuplicateCustomerGroups(customers), [customers]);
   const totalExtraDuplicates = useMemo(
@@ -231,16 +277,28 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               ))}
             </div>
 
-            <div className="relative w-full sm:w-64">
-              <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search name, handle, phone..."
-                aria-label="Search customers"
-                className="w-full min-h-[44px] sm:min-h-[36px] pl-9 pr-3 py-1 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs text-[#0F172A] focus:outline-none focus:border-[#2563EB]"
-              />
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-56">
+                <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search name, handle, phone..."
+                  aria-label="Search customers"
+                  className="w-full min-h-[44px] sm:min-h-[36px] pl-9 pr-3 py-1 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs text-[#0F172A] focus:outline-none focus:border-[#2563EB]"
+                />
+              </div>
+              <select
+                value={sortMode}
+                onChange={(e) => setSortMode(e.target.value as 'recent' | 'spend' | 'orders')}
+                aria-label="Sort customers"
+                className="min-h-[44px] sm:min-h-[36px] px-2.5 py-1 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs font-medium text-[#0F172A] shrink-0"
+              >
+                <option value="recent">Sort: Recent</option>
+                <option value="spend">Sort: Highest Spend</option>
+                <option value="orders">Sort: Most Orders</option>
+              </select>
             </div>
           </div>
 
@@ -253,6 +311,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 { id: 'all', label: 'All Buyers' },
                 { id: 'repeat', label: 'Verified Repeat' },
                 { id: 'risk', label: 'COD Risk' },
+                { id: 'no_orders', label: 'Zero Orders' },
               ] as const
             ).map((f) => (
               <button
@@ -318,6 +377,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                       {c.address && (
                         <div className="text-[#64748B] truncate">{c.address}</div>
                       )}
+                      {trust?.lastOrder && (
+                        <div className="text-[#64748B] font-mono tabular-nums truncate">
+                          Last: {trust.lastOrder.orderNumber} · {formatTimestamp(trust.lastOrder.createdAt)} ·{' '}
+                          <span className="capitalize">{trust.lastOrder.status}</span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="text-[11px] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
@@ -354,11 +419,20 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 pt-1">
+                      {c.phone && (
+                        <a
+                          href={`tel:${c.phone.replace(/[^+\d]/g, '')}`}
+                          className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3.5 py-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-xs font-semibold text-[#0F172A] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                        >
+                          <Phone className="w-3.5 h-3.5 text-[#16A34A]" />
+                          <span>Call</span>
+                        </a>
+                      )}
                       {onOpenCustomerChat && (
                         <button
                           type="button"
                           onClick={() => onOpenCustomerChat(c.id)}
-                          className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 py-1.5 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] text-xs font-semibold text-[#1D4ED8] hover:bg-[#DBEAFE]"
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 py-1.5 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] text-xs font-semibold text-[#1D4ED8] hover:bg-[#DBEAFE] whitespace-nowrap"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                           <span>Open Chat</span>
@@ -367,7 +441,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                       <button
                         type="button"
                         onClick={() => openEdit(c)}
-                        className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-xs font-semibold text-[#0F172A] hover:bg-[#F8FAFC]"
+                        className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 py-1.5 rounded-lg border border-[#E2E8F0] bg-white text-xs font-semibold text-[#0F172A] hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                         <span>Edit</span>
@@ -419,6 +493,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                           <div className="truncate text-[11px] text-[#64748B]">
                             {c.address || 'No delivery address'}
                           </div>
+                          {trust?.lastOrder && (
+                            <div className="truncate text-[10px] font-mono text-[#64748B]">
+                              Last: {trust.lastOrder.orderNumber} · {formatTimestamp(trust.lastOrder.createdAt)}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-[11px] whitespace-nowrap">
                           {!trust || totalTracked === 0 ? (
@@ -454,6 +533,15 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {c.phone && (
+                              <a
+                                href={`tel:${c.phone.replace(/[^+\d]/g, '')}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] hover:bg-[#F1F5F9] text-[11px] font-medium"
+                              >
+                                <Phone className="w-3 h-3 text-[#16A34A]" />
+                                <span>Call</span>
+                              </a>
+                            )}
                             {onOpenCustomerChat && (
                               <button
                                 type="button"

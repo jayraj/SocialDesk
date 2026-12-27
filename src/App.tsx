@@ -30,8 +30,14 @@ import {
   Check,
   ShieldCheck,
   AlertTriangle,
+  Bell,
+  BellOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { MobileInstallPromptBanner, PWAInstallButton } from './components/PWAInstallButton';
 import { AuthPage } from './components/AuthPage';
 import { LandingPageV1 } from './components/LandingPageV1';
 import { AdminDashboardView } from './components/AdminDashboardView';
@@ -49,6 +55,7 @@ import { PayCheckoutPage } from './components/PayCheckoutPage';
 import { ProductCheckoutPage } from './components/ProductCheckoutPage';
 import { ShopStorefrontPage } from './components/ShopStorefrontPage';
 import { LegalPage } from './components/LegalPages';
+import { usePushAlerts } from './hooks/usePushAlerts';
 import {
   createDemoWorkspaceState,
   DEMO_OWNER_EMAIL,
@@ -77,6 +84,7 @@ import {
   loadStoreSealedMetaConnection,
   loadStoreSealedWhatsAppConnection,
   resolveUserWorkspaces,
+  saveStoreSealedEsewaConnection,
   seedSampleStorefront,
   sendSellerReply,
   syncPublicCatalog,
@@ -285,6 +293,33 @@ function WorkspaceApp() {
     }, 3400);
   }, []);
 
+  const handleNotificationNavigate = useCallback(
+    (target: { tab?: WorkspaceTab; conversationId?: string }) => {
+      if (target.conversationId) {
+        setActiveTab('inbox');
+        setSelectedConversationId(target.conversationId);
+        setMobileInboxThreadOpen(true);
+        return;
+      }
+      if (target.tab) {
+        setActiveTab(target.tab);
+        setMobileInboxThreadOpen(false);
+      }
+    },
+    []
+  );
+
+  const pushAlerts = usePushAlerts({
+    user,
+    activeStoreId,
+    isDemo,
+    isSuperAdmin,
+    conversations,
+    checkoutSubmissions,
+    onNavigateTarget: handleNotificationNavigate,
+    onShowToast: showToast,
+  });
+
   // Auth listener & multi-shop workspace discovery
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
@@ -343,11 +378,22 @@ function WorkspaceApp() {
           }
         } catch (err) {
           console.error('Failed to initialize workspace:', err);
-          setWorkspaceError(
-            err instanceof Error
-              ? err.message
-              : 'Could not load your store workspace. Please try signing in again.'
-          );
+          const raw = err instanceof Error ? err.message : '';
+          let friendly = raw || 'Could not load your store workspace. Please try signing in again.';
+          try {
+            const parsed = JSON.parse(raw) as {
+              error?: string;
+              authInfo?: { emailVerified?: boolean | null; email?: string | null };
+            };
+            if (parsed?.authInfo?.emailVerified === false) {
+              friendly = `Please verify your email address (${parsed.authInfo.email || 'check your inbox'}) or sign in with Google to activate your store workspace.`;
+            } else if (parsed?.error) {
+              friendly = parsed.error;
+            }
+          } catch {
+            // Keep raw message if not JSON
+          }
+          setWorkspaceError(friendly);
           setWorkspacesReady(true);
         }
       } else {
@@ -618,6 +664,7 @@ function WorkspaceApp() {
     store?.currency,
     store?.shippingFee,
     store?.outsideValleyShippingFee,
+    store?.freeShippingThreshold,
     store?.codEnabled,
     store?.shippingPolicy,
     store?.shopLocation,
@@ -727,19 +774,38 @@ function WorkspaceApp() {
           { headers: { Authorization: `Bearer ${token}` } }
         );
         if (!statusRes.ok || cancelled) return;
-        const statusData = (await statusRes.json()) as { connected?: boolean };
-        if (statusData.connected || cancelled) return;
+        const statusData = (await statusRes.json()) as { configured?: boolean };
+        if (statusData.configured || cancelled) return;
 
         const saved = await loadStoreSealedEsewaConnection(activeStoreId);
         if (!saved?.sealedToken || cancelled) return;
-        await fetch('/api/esewa/hydrate', {
+        const hydrateRes = await fetch('/api/esewa/hydrate', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ storeId: activeStoreId, sealedToken: saved.sealedToken }),
+          body: JSON.stringify({
+            storeId: activeStoreId,
+            sealedToken: saved.sealedToken,
+            productCode: saved.productCode || store.esewaProductCode || '',
+            env: store.esewaEnv ?? 'sandbox',
+          }),
         });
+        if (hydrateRes.ok && !cancelled) {
+          const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+            ok?: boolean;
+            sealedConnection?: string;
+            productCode?: string;
+          } | null;
+          if (hydrateData?.ok && hydrateData.sealedConnection) {
+            void saveStoreSealedEsewaConnection(
+              activeStoreId,
+              hydrateData.productCode || saved.productCode || 'EPAYTEST',
+              hydrateData.sealedConnection
+            );
+          }
+        }
       } catch {
         // Ignore transient hydration failures
       }
@@ -805,7 +871,7 @@ function WorkspaceApp() {
             if (res.status === 400 && !cancelled) {
               const saved = await loadStoreSealedEsewaConnection(activeStoreId);
               if (saved?.sealedToken && !cancelled) {
-                await fetch('/api/esewa/hydrate', {
+                const hydrateRes = await fetch('/api/esewa/hydrate', {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
@@ -814,9 +880,16 @@ function WorkspaceApp() {
                   body: JSON.stringify({
                     storeId: activeStoreId,
                     sealedToken: saved.sealedToken,
+                    productCode: saved.productCode || store.esewaProductCode || '',
+                    env: store.esewaEnv ?? 'sandbox',
                   }),
                 });
-                res = await callCheck();
+                const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+                  ok?: boolean;
+                } | null;
+                if (hydrateRes.ok && hydrateData?.ok && !cancelled) {
+                  res = await callCheck();
+                }
               }
             }
 
@@ -961,7 +1034,7 @@ function WorkspaceApp() {
             if (res.status === 400 && !cancelled) {
               const saved = await loadStoreSealedKhaltiConnection(activeStoreId);
               if (saved?.sealedToken && !cancelled) {
-                await fetch('/api/khalti/hydrate', {
+                const hydrateRes = await fetch('/api/khalti/hydrate', {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
@@ -972,7 +1045,12 @@ function WorkspaceApp() {
                     sealedToken: saved.sealedToken,
                   }),
                 });
-                res = await callCheck();
+                const hydrateData = (await hydrateRes.json().catch(() => null)) as {
+                  ok?: boolean;
+                } | null;
+                if (hydrateRes.ok && hydrateData?.ok && !cancelled) {
+                  res = await callCheck();
+                }
               }
             }
 
@@ -2889,7 +2967,7 @@ function WorkspaceApp() {
         {toast && (
           <div
             role="status"
-            className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 px-4 py-2.5 rounded-lg bg-[#0F172A] text-white text-xs font-medium shadow-md text-center sm:text-left"
+            className="fixed top-3 right-3 left-3 sm:top-auto sm:bottom-4 sm:right-4 sm:left-auto z-50 px-4 py-2.5 rounded-lg bg-[#0F172A] text-white text-xs font-medium shadow-md text-center sm:text-left"
           >
             {toast}
           </div>
@@ -3218,6 +3296,8 @@ function WorkspaceApp() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            <PWAInstallButton variant="compact" />
+
             {!isSuperAdmin && isOwner && !isDemo && store && !store.sampleSeeded && conversations.length === 0 && (
               <button
                 type="button"
@@ -3275,6 +3355,8 @@ function WorkspaceApp() {
             </button>
           </div>
         </header>
+
+        <OfflineIndicator />
 
         <main
           className={
@@ -3365,6 +3447,7 @@ function WorkspaceApp() {
             <>
               {isOwner &&
                 activeTab !== 'superadmin' &&
+                !(activeTab === 'inbox' && mobileInboxThreadOpen) &&
                 (() => {
                   const subHealth = getSubscriptionHealth(store);
                   if (
@@ -3374,7 +3457,7 @@ function WorkspaceApp() {
                     return null;
                   }
                   return (
-                    <div className="mb-3 px-3.5 py-2.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <div className="mb-3 px-3.5 py-2 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                       <div className="text-[#92400E]">
                         <strong className="font-semibold">
                           {currentPlanDef.name} plan renewal needed:
@@ -3384,13 +3467,54 @@ function WorkspaceApp() {
                       <button
                         type="button"
                         onClick={openBillingTab}
-                        className="font-semibold text-[#B45309] hover:text-[#92400E] underline whitespace-nowrap shrink-0 cursor-pointer"
+                        className="font-semibold text-[#B45309] hover:text-[#92400E] underline whitespace-nowrap shrink-0 cursor-pointer text-left sm:text-right"
                       >
                         Renew in Plan &amp; Billing
                       </button>
                     </div>
                   );
                 })()}
+
+              {!(activeTab === 'inbox' && mobileInboxThreadOpen) && (
+                <>
+                  <MobileInstallPromptBanner />
+                  {pushAlerts.shouldShowPrompt && (
+                    <div className="mb-2.5 px-3 py-2.5 rounded-xl bg-white border border-[#E2E8F0] flex items-center justify-between gap-2.5 shadow-xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-lg bg-[#EFF6FF] text-[#2563EB] flex items-center justify-center shrink-0">
+                          <Bell className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#0F172A] truncate">
+                            Enable Push Alerts for DMs &amp; Orders
+                          </div>
+                          <div className="text-[11px] text-[#64748B] truncate">
+                            Get buzzed on your phone the second a shopper messages or checks out
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void pushAlerts.enablePushAlerts()}
+                          disabled={pushAlerts.busy}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                        >
+                          {pushAlerts.busy ? '...' : 'Turn On'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={pushAlerts.dismissPrompt}
+                          aria-label="Dismiss push notification prompt"
+                          className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
 
               {activeTab === 'inbox' && (
                 <InboxView
@@ -3448,6 +3572,7 @@ function WorkspaceApp() {
                   isOwner={isOwner}
                   isDemo={isDemo}
                   demoHandlers={ordersDemoHandlers}
+                  onDemoUpdateStore={handleDemoUpdateStore}
                   store={store}
                   teamRoster={teamRoster}
                   orders={orders}
@@ -3456,6 +3581,7 @@ function WorkspaceApp() {
                   conversations={conversations}
                   initialRepFilter={ordersRepFilter}
                   initialStatusFilter={ordersStatusFilter}
+                  onOpenCustomerChat={openCustomerInInbox}
                   onShowToast={showToast}
                 />
               )}
@@ -3539,6 +3665,8 @@ function WorkspaceApp() {
                   isDemo={isDemo}
                   onInvitesChanged={() => void refreshInvites()}
                   teamRoster={teamRoster}
+                  conversations={conversations}
+                  orders={orders}
                   onOpenBillingTab={openBillingTab}
                   onShowToast={showToast}
                 />
@@ -3766,6 +3894,89 @@ function WorkspaceApp() {
               </button>
             </div>
 
+            {/* Mobile App & Push Notification Controls */}
+            {!isSuperAdmin && (
+              <div className="py-1 border-t border-[#F1F5F9]">
+                <PWAInstallButton
+                  variant="menu-row"
+                  onActionDone={() => setAccountMenuOpen(false)}
+                />
+
+                {pushAlerts.supportsNotifications && (
+                  <button
+                    type="button"
+                    disabled={pushAlerts.busy}
+                    onClick={() =>
+                      void (pushAlerts.pushEnabled
+                        ? pushAlerts.disablePushAlerts()
+                        : pushAlerts.enablePushAlerts())
+                    }
+                    className="w-full min-h-[42px] px-4 py-2 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      {pushAlerts.pushEnabled ? (
+                        <Bell className="w-4 h-4 text-[#2563EB]" />
+                      ) : (
+                        <BellOff className="w-4 h-4 text-[#64748B]" />
+                      )}
+                      <span>Push Alerts</span>
+                    </span>
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        pushAlerts.pushEnabled
+                          ? 'text-[#15803D]'
+                          : pushAlerts.permission === 'denied'
+                            ? 'text-[#B91C1C]'
+                            : 'text-[#2563EB]'
+                      }`}
+                    >
+                      {pushAlerts.pushEnabled
+                        ? 'On'
+                        : pushAlerts.permission === 'denied'
+                          ? 'Blocked'
+                          : 'Turn On'}
+                    </span>
+                  </button>
+                )}
+
+                <div className="w-full min-h-[40px] px-4 py-1.5 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={pushAlerts.toggleSound}
+                    className="flex items-center gap-2.5 text-xs font-medium text-[#0F172A] hover:text-[#2563EB] cursor-pointer"
+                  >
+                    {pushAlerts.soundEnabled ? (
+                      <Volume2 className="w-4 h-4 text-[#2563EB]" />
+                    ) : (
+                      <VolumeX className="w-4 h-4 text-[#64748B]" />
+                    )}
+                    <span>Alert Chime</span>
+                  </button>
+                  <div className="flex items-center gap-2">
+                    {pushAlerts.pushEnabled && (
+                      <button
+                        type="button"
+                        disabled={pushAlerts.busy}
+                        onClick={() => void pushAlerts.sendTestPushAlert()}
+                        className="text-[11px] font-semibold text-[#2563EB] hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        Test
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={pushAlerts.toggleSound}
+                      className={`text-[11px] font-semibold cursor-pointer ${
+                        pushAlerts.soundEnabled ? 'text-[#15803D]' : 'text-[#64748B]'
+                      }`}
+                    >
+                      {pushAlerts.soundEnabled ? 'On' : 'Muted'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Storefront Switcher (only shown when multiple shops exist) */}
             {!isSuperAdmin && workspaces.length > 1 && activeStoreId && (
               <div className="py-1.5 border-t border-[#F1F5F9]">
@@ -3810,8 +4021,8 @@ function WorkspaceApp() {
               </div>
             )}
 
-            {/* Plan Summary */}
-            {!isSuperAdmin && store && (
+            {/* Plan Summary (Owner only so sales reps stay focused on closing) */}
+            {!isSuperAdmin && isOwner && store && (
               <div className="px-4 py-2.5 border-t border-[#F1F5F9] flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-xs font-medium text-[#0F172A] truncate">
@@ -3823,15 +4034,13 @@ function WorkspaceApp() {
                     </div>
                   )}
                 </div>
-                {isOwner && (
-                  <button
-                    type="button"
-                    onClick={openBillingTab}
-                    className="text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8] whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Upgrade
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={openBillingTab}
+                  className="text-xs font-semibold text-[#2563EB] hover:text-[#1D4ED8] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Upgrade
+                </button>
               </div>
             )}
 
@@ -4002,9 +4211,7 @@ function WorkspaceApp() {
       {toast && (
         <div
           role="status"
-          className={`fixed right-4 left-4 sm:left-auto z-50 px-4 py-2.5 rounded-lg bg-[#0F172A] text-white text-xs font-medium shadow-md text-center sm:text-left ${
-            hideMobileBottomNav ? 'bottom-4' : 'bottom-[72px] lg:bottom-4'
-          }`}
+          className="fixed top-3 right-3 left-3 sm:top-auto sm:bottom-4 sm:right-4 sm:left-auto z-50 px-4 py-2.5 rounded-lg bg-[#0F172A] text-white text-xs font-medium shadow-md text-center sm:text-left"
         >
           {toast}
         </div>

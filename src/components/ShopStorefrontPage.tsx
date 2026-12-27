@@ -34,6 +34,7 @@ export const ShopStorefrontPage: React.FC = () => {
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'in_stock'>('all');
+  const [sortMode, setSortMode] = useState<'featured' | 'price_asc' | 'price_desc'>('featured');
   const [brokenImgIds, setBrokenImgIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -101,8 +102,12 @@ export const ShopStorefrontPage: React.FC = () => {
             (item.colors ?? []).some((c) => parseColorToken(c).label.toLowerCase().includes(q))
         )
       : items;
-    return [...filtered].sort((a, b) => Number(b.stock > 0) - Number(a.stock > 0));
-  }, [allActiveItems, filterMode, searchQuery]);
+    return [...filtered].sort((a, b) => {
+      if (sortMode === 'price_asc') return a.price - b.price;
+      if (sortMode === 'price_desc') return b.price - a.price;
+      return Number(b.stock > 0) - Number(a.stock > 0);
+    });
+  }, [allActiveItems, filterMode, searchQuery, sortMode]);
 
   useEffect(() => {
     if (typeof document !== 'undefined' && storeName) {
@@ -145,87 +150,95 @@ export const ShopStorefrontPage: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A]">
-      {/* Consolidated Shop Top Bar */}
-      <header className="bg-white border-b border-[#E2E8F0] sticky top-0 z-20">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2 md:gap-6">
-          <div className="flex items-start gap-2.5 min-w-0">
-            <ShoppingBag className="w-4 h-4 text-[#2563EB] shrink-0 mt-1" />
-            <div className="min-w-0">
-              <h1 className="font-display text-base sm:text-lg font-semibold text-[#0F172A] truncate leading-snug">
-                {storeName}
-              </h1>
-              {(storefront?.shopLocation?.trim() || safeMapUrl) && (
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#64748B] mt-0.5">
-                  {storefront?.shopLocation?.trim() && (
-                    <span className="inline-flex items-center gap-1 min-w-0">
-                      <MapPin className="w-3 h-3 text-[#64748B] shrink-0" />
-                      <span className="truncate">{storefront.shopLocation}</span>
-                    </span>
-                  )}
-                  {safeMapUrl && (
-                    <>
-                      {storefront?.shopLocation?.trim() && (
-                        <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
-                      )}
-                      <a
-                        href={safeMapUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-medium text-[#2563EB] hover:text-[#1D4ED8] hover:underline whitespace-nowrap"
-                      >
-                        Open Google Maps ↗
-                      </a>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
+      {/* Slim Mobile Sticky Bar (<=52px) */}
+      <header className="bg-white/95 backdrop-blur border-b border-[#E2E8F0] sticky top-0 z-20">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-[52px] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShoppingBag className="w-4 h-4 text-[#2563EB] shrink-0" />
+            <h1 className="font-display text-base sm:text-lg font-semibold text-[#0F172A] truncate">
+              {storeName}
+            </h1>
           </div>
-
-          {paymentMethodsList.length > 0 && (
-            <div className="text-xs text-[#475569] md:text-right pl-6 md:pl-0 shrink-0">
-              <span className="text-[#64748B]">Accepted payments: </span>
-              <span className="font-medium text-[#0F172A]">
-                {paymentMethodsList.join(' · ')}
-              </span>
-            </div>
-          )}
+          <span className="text-xs font-mono tabular-nums text-[#64748B] shrink-0">
+            {allActiveItems.length} {allActiveItems.length === 1 ? 'item' : 'items'}
+          </span>
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
-        {/* Slim Delivery Info Strip (only shown when delivery policy/fees are configured) */}
-        {hasDeliveryRates && storefront && (
-          <div className="bg-white border border-[#E2E8F0] rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-            <div className="flex items-start gap-2 text-[#475569]">
-              <Truck className="w-4 h-4 text-[#2563EB] shrink-0 mt-0.5" />
-              <span>
-                {storefront.shippingPolicy?.trim() ||
-                  'Fast dispatch after order confirmation.'}
-              </span>
-            </div>
-            <div className="font-mono tabular-nums text-[11px] text-[#64748B] whitespace-nowrap shrink-0">
-              Inside Valley:{' '}
-              <strong className="text-[#0F172A] font-semibold">
-                {storefront.shippingFee > 0
-                  ? formatMoney(storefront.shippingFee, currency)
-                  : 'Free'}
-              </strong>
-              <span aria-hidden="true"> · </span>
-              Outside Valley:{' '}
-              <strong className="text-[#0F172A] font-semibold">
-                {(storefront.outsideValleyShippingFee ?? storefront.shippingFee) > 0
-                  ? formatMoney(
-                      storefront.outsideValleyShippingFee ?? storefront.shippingFee,
-                      currency
-                    )
-                  : 'Free'}
-              </strong>
-            </div>
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4 sm:space-y-5">
+        {/* Non-Sticky Store Trust & Location Banner */}
+        {(storefront?.shopLocation?.trim() || safeMapUrl || paymentMethodsList.length > 0 || (hasDeliveryRates && storefront)) && (
+          <div className="bg-white border border-[#E2E8F0] rounded-xl px-4 py-3 space-y-2 text-xs">
+            {(storefront?.shopLocation?.trim() || safeMapUrl || paymentMethodsList.length > 0) && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                {(storefront?.shopLocation?.trim() || safeMapUrl) ? (
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[#64748B]">
+                    {storefront?.shopLocation?.trim() && (
+                      <span className="inline-flex items-center gap-1 min-w-0">
+                        <MapPin className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                        <span className="text-[#0F172A] font-medium truncate">{storefront.shopLocation}</span>
+                      </span>
+                    )}
+                    {safeMapUrl && (
+                      <>
+                        {storefront?.shopLocation?.trim() && <span aria-hidden="true" className="text-[#CBD5E1]">·</span>}
+                        <a
+                          href={safeMapUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-medium text-[#2563EB] hover:underline whitespace-nowrap"
+                        >
+                          Open Google Maps ↗
+                        </a>
+                      </>
+                    )}
+                  </div>
+                ) : <div />}
+
+                {paymentMethodsList.length > 0 && (
+                  <div className="text-[#475569] shrink-0">
+                    <span className="text-[#64748B]">Accepted: </span>
+                    <span className="font-medium text-[#0F172A]">
+                      {paymentMethodsList.join(' · ')}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {hasDeliveryRates && storefront && (
+              <div className="pt-2 border-t border-[#F1F5F9] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-start gap-2 text-[#475569]">
+                  <Truck className="w-4 h-4 text-[#2563EB] shrink-0 mt-0.5" />
+                  <span>
+                    {storefront.shippingPolicy?.trim() ||
+                      'Fast dispatch after order confirmation.'}
+                  </span>
+                </div>
+                <div className="font-mono tabular-nums text-[11px] text-[#64748B] whitespace-nowrap shrink-0">
+                  Inside:{' '}
+                  <strong className="text-[#0F172A] font-semibold">
+                    {storefront.shippingFee > 0
+                      ? formatMoney(storefront.shippingFee, currency)
+                      : 'Free'}
+                  </strong>
+                  <span aria-hidden="true"> · </span>
+                  Outside:{' '}
+                  <strong className="text-[#0F172A] font-semibold">
+                    {(storefront.outsideValleyShippingFee ?? storefront.shippingFee) > 0
+                      ? formatMoney(
+                          storefront.outsideValleyShippingFee ?? storefront.shippingFee,
+                          currency
+                        )
+                      : 'Free'}
+                  </strong>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Search & Stock Availability Segmented Controls */}
+        {/* Search, Stock Availability & Sort Controls */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="relative flex-1 sm:max-w-md">
             <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -249,37 +262,50 @@ export const ShopStorefrontPage: React.FC = () => {
             )}
           </div>
 
-          <div
-            role="tablist"
-            aria-label="Filter storefront products"
-            className="inline-flex items-center gap-1 p-1 bg-white border border-[#E2E8F0] rounded-xl self-start sm:self-auto"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === 'all'}
-              onClick={() => setFilterMode('all')}
-              className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                filterMode === 'all'
-                  ? 'bg-[#0F172A] text-white'
-                  : 'text-[#64748B] hover:text-[#0F172A]'
-              }`}
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="Filter storefront products"
+              className="inline-flex items-center gap-1 p-1 bg-white border border-[#E2E8F0] rounded-xl"
             >
-              All ({allActiveItems.length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === 'in_stock'}
-              onClick={() => setFilterMode('in_stock')}
-              className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                filterMode === 'in_stock'
-                  ? 'bg-[#0F172A] text-white'
-                  : 'text-[#64748B] hover:text-[#0F172A]'
-              }`}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filterMode === 'all'}
+                onClick={() => setFilterMode('all')}
+                className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  filterMode === 'all'
+                    ? 'bg-[#0F172A] text-white'
+                    : 'text-[#64748B] hover:text-[#0F172A]'
+                }`}
+              >
+                All ({allActiveItems.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filterMode === 'in_stock'}
+                onClick={() => setFilterMode('in_stock')}
+                className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  filterMode === 'in_stock'
+                    ? 'bg-[#0F172A] text-white'
+                    : 'text-[#64748B] hover:text-[#0F172A]'
+                }`}
+              >
+                In Stock ({inStockCount})
+              </button>
+            </div>
+
+            <select
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as 'featured' | 'price_asc' | 'price_desc')}
+              aria-label="Sort products"
+              className="min-h-[44px] px-3 py-1.5 rounded-xl bg-white border border-[#E2E8F0] text-xs font-medium text-[#0F172A]"
             >
-              In Stock ({inStockCount})
-            </button>
+              <option value="featured">Sort: Featured</option>
+              <option value="price_asc">Price: Low → High</option>
+              <option value="price_desc">Price: High → Low</option>
+            </select>
           </div>
         </div>
 
@@ -357,10 +383,18 @@ export const ShopStorefrontPage: React.FC = () => {
                         <span className="font-mono truncate">{item.sku || 'ITEM'}</span>
                         <span
                           className={`font-medium shrink-0 ${
-                            inStock ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                            inStock
+                              ? item.stock <= 5
+                                ? 'text-[#D97706] font-semibold'
+                                : 'text-[#16A34A]'
+                              : 'text-[#DC2626]'
                           }`}
                         >
-                          {inStock ? `${item.stock} left` : 'Out of stock'}
+                          {inStock
+                            ? item.stock <= 5
+                              ? `Only ${item.stock} left`
+                              : `${item.stock} left`
+                            : 'Out of stock'}
                         </span>
                       </div>
                       <h2 className="text-sm sm:text-base font-semibold text-[#0F172A] line-clamp-2 leading-snug">

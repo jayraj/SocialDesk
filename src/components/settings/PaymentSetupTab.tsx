@@ -1,10 +1,20 @@
 import React, { useState } from 'react';
-import { ArrowLeft, ArrowRight, ChevronDown, QrCode, ShieldCheck, Upload } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronDown,
+  ExternalLink,
+  QrCode,
+  ShieldCheck,
+  Upload,
+} from 'lucide-react';
 import { EsewaEnv } from '../../types/socialdesk';
-import { buildEffectiveQrPayload } from '../../utils/paymentQr';
+import { buildEffectiveQrPayload, buildShopStorefrontUrl } from '../../utils/paymentQr';
 import { QrCodePreview } from '../QrCodePreview';
 
 interface PaymentSetupTabProps {
+  storeId?: string;
+  isDemo?: boolean;
   storeName: string;
   codEnabled: boolean;
   onCodEnabledChange: (val: boolean) => void;
@@ -49,11 +59,14 @@ interface PaymentSetupTabProps {
   onDisableKhalti: () => void;
   onboardingMode: boolean;
   savingStore: boolean;
+  hasUnsavedChanges?: boolean;
   onBack: () => void;
   onSave: () => void;
 }
 
 export const PaymentSetupTab: React.FC<PaymentSetupTabProps> = ({
+  storeId = '',
+  isDemo = false,
   storeName,
   codEnabled,
   onCodEnabledChange,
@@ -98,9 +111,17 @@ export const PaymentSetupTab: React.FC<PaymentSetupTabProps> = ({
   onDisableKhalti,
   onboardingMode,
   savingStore,
+  hasUnsavedChanges = false,
   onBack,
   onSave,
 }) => {
+  const previewStoreUrl =
+    !isDemo && storeId.trim()
+      ? buildShopStorefrontUrl({
+          origin: typeof window !== 'undefined' ? window.location.origin : '',
+          storeId,
+        })
+      : '';
   const [manualQrOpen, setManualQrOpen] = useState(Boolean(paymentLinkUrl.trim() && !paymentQrPayload.trim()));
   const [esewaOpen, setEsewaOpen] = useState(Boolean(esewaEnabled));
   const [khaltiOpen, setKhaltiOpen] = useState(Boolean(khaltiEnabled || highlightKhaltiCard));
@@ -536,14 +557,34 @@ export const PaymentSetupTab: React.FC<PaymentSetupTabProps> = ({
 
       {/* Save Footer */}
       <div className="sticky bottom-[68px] lg:bottom-3 z-20 bg-white/95 backdrop-blur border border-[#E2E8F0] rounded-xl p-2.5 sm:p-3 shadow-sm flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2">
-        <button
-          type="button"
-          onClick={onBack}
-          className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-[38px] px-4 py-2 rounded-lg border border-[#E2E8F0] bg-white text-xs font-medium text-[#475569] hover:text-[#0F172A] whitespace-nowrap"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-          <span>Back: Delivery</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onBack}
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-[38px] px-4 py-2 rounded-lg border border-[#E2E8F0] bg-white text-xs font-medium text-[#475569] hover:text-[#0F172A] whitespace-nowrap"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back: Delivery</span>
+          </button>
+
+          {previewStoreUrl && (
+            <a
+              href={previewStoreUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-[38px] px-3.5 py-2 rounded-lg border border-[#E2E8F0] bg-white text-xs font-medium text-[#334155] hover:bg-[#F8FAFC] hover:text-[#0F172A] whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-[#2563EB]" />
+              <span>Preview Shop Checkout</span>
+            </a>
+          )}
+
+          {hasUnsavedChanges && (
+            <span className="text-[11px] font-medium text-[#B45309] whitespace-nowrap">
+              Unsaved changes
+            </span>
+          )}
+        </div>
 
         <button
           type="submit"

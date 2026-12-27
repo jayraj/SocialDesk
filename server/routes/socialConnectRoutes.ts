@@ -666,10 +666,29 @@ export function registerSocialConnectRoutes(app: Express, deps: RegisterSocialCo
     }
 
     if (oauthErr || !code) {
+      if (state) {
+        savePendingOAuthCallback(state, {
+          uid: stateCheck.uid,
+          storeId: stateCheck.storeId,
+          flow: 'meta',
+          exchangeSecretHash: stateCheck.exchangeSecretHash,
+          error: oauthErr || 'Meta sign-in was cancelled.',
+        });
+      }
       res
         .status(400)
         .send(renderOAuthCallbackHtml(false, oauthErr || 'Meta sign-in was cancelled.', 'meta'));
       return;
+    }
+
+    if (state) {
+      savePendingOAuthCallback(state, {
+        uid: stateCheck.uid,
+        storeId: stateCheck.storeId,
+        flow: 'meta',
+        exchangeSecretHash: stateCheck.exchangeSecretHash,
+        inProgress: true,
+      });
     }
 
     const result = await completeUnifiedMetaExchange({
@@ -678,6 +697,15 @@ export function registerSocialConnectRoutes(app: Express, deps: RegisterSocialCo
       storeId: stateCheck.storeId,
     });
     if (!result.ok) {
+      if (state) {
+        savePendingOAuthCallback(state, {
+          uid: stateCheck.uid,
+          storeId: stateCheck.storeId,
+          flow: 'meta',
+          exchangeSecretHash: stateCheck.exchangeSecretHash,
+          error: result.error,
+        });
+      }
       res.status(result.status).send(renderOAuthCallbackHtml(false, result.error, 'meta'));
       return;
     }
@@ -687,6 +715,8 @@ export function registerSocialConnectRoutes(app: Express, deps: RegisterSocialCo
         uid: stateCheck.uid,
         storeId: stateCheck.storeId,
         flow: 'meta',
+        exchangeSecretHash: stateCheck.exchangeSecretHash,
+        inProgress: false,
         completed: true,
       });
     }
